@@ -41,7 +41,7 @@ codesign --force --sign - --timestamp=none --generate-entitlement-der \
 codesign --force --sign - --timestamp=none --generate-entitlement-der \
   --entitlements apps/ios/Captae/Captae.entitlements "$app"
 for bundle in "$app" "$extension"; do
-  codesign -d --entitlements - "$bundle" > "$build_dir/entitlements.plist"
+  codesign -d --entitlements - --xml "$bundle" > "$build_dir/entitlements.plist"
   test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.application-groups:0' "$build_dir/entitlements.plist")" = group.app.captae.mobile
 done
 codesign --verify --deep --strict "$app"
