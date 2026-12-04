@@ -12,6 +12,25 @@ export RUSTUP_TOOLCHAIN=stable
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 cargo fetch --locked --target aarch64-apple-ios --target aarch64-apple-darwin
 bash scripts/mobile/build-rust-ios.sh
+# Xcode 26.6 times out while inferring the result type of the nested row-width expression.
+git apply - <<'PATCH'
+diff --git a/apps/ios/Captae/Downloads/DownloadsView.swift b/apps/ios/Captae/Downloads/DownloadsView.swift
+--- a/apps/ios/Captae/Downloads/DownloadsView.swift
++++ b/apps/ios/Captae/Downloads/DownloadsView.swift
+@@ -265,6 +265,11 @@ struct CenteredFlow: Layout {
+     let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+     let rows = lines(sizes, width: width)
+     let height = rows.reduce(CGFloat(0)) { h, row in h + (row.map { sizes[$0].height }.max() ?? 0) } + lineSpacing * CGFloat(max(rows.count - 1, 0))
+-    let widest = rows.map { row in row.reduce(CGFloat(0)) { $0 + sizes[$1].width } + spacing * CGFloat(max(row.count - 1, 0)) }.max() ?? 0
++    let widths: [CGFloat] = rows.map { row in
++      let contentWidth = row.reduce(CGFloat.zero) { total, index in total + sizes[index].width }
++      let gapCount = max(row.count - 1, 0)
++      return contentWidth + spacing * CGFloat(gapCount)
++    }
++    let widest = widths.max() ?? 0
+     return CGSize(width: proposal.width ?? widest, height: height)
+   }
+PATCH
 (cd apps/ios && xcodegen generate)
 
 build_dir="$(mktemp -d)"
