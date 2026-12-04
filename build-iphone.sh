@@ -27,7 +27,7 @@ framework="$app/Frameworks/CaptaeKit.framework"
 extension="$app/PlugIns/CaptaeShare.appex"
 for bundle in "$framework" "$extension" "$app"; do
   binary="$bundle/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Info.plist")"
-  xcrun lipo -verify_arch arm64 "$binary"
+  xcrun lipo "$binary" -verify_arch arm64
   xcrun vtool -show-build "$binary" | awk '$1 == "platform" && ($2 == "IOS" || $2 == "2") { ios=1 } END { exit !ios }'
 done
 test "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist")" = iphoneos
