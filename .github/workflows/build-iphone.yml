@@ -1,0 +1,40 @@
+name: Build Captae for iPhone
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build-iphone.yml
+      - build-iphone.sh
+permissions:
+  contents: read
+jobs:
+  iphone:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out build script
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check out Captae v0.5.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: sol1560/Captae
+          ref: 9bea488e8e4e16882edf85b66586431980a75ad3
+          path: upstream
+          persist-credentials: false
+      - name: Build and check the device binaries
+        run: bash build-iphone.sh
+      - name: Save IPA and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Captae-iPhone
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
