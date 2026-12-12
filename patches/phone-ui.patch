@@ -352,7 +352,7 @@ index e16cbd0..8c4d230 100644
  }
  
 diff --git a/apps/ios/Captae/Downloads/Composer.swift b/apps/ios/Captae/Downloads/Composer.swift
-index 1b2027c..9586ceb 100644
+index 1b2027c..88b1b0f 100644
 --- a/apps/ios/Captae/Downloads/Composer.swift
 +++ b/apps/ios/Captae/Downloads/Composer.swift
 @@ -2,7 +2,6 @@
@@ -522,7 +522,7 @@ index 1b2027c..9586ceb 100644
          // 下载页空状态里点的发送：sheet 一出来就在读取
          if model.isDemo { phase = .reading } else { send() }
        } else if !model.demo || model.demoFocusComposer {
-@@ -333,20 +338,39 @@ struct ComposerSheet: View {
+@@ -333,20 +338,43 @@ struct ComposerSheet: View {
        }
      }
      // 往下拖掉 sheet：正在读的一起停
@@ -553,6 +553,10 @@ index 1b2027c..9586ceb 100644
 +    let page = SourceLink.first(in: text)
 +    let url = page?.absoluteString ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
      guard !url.isEmpty else { return }
++    if target == .phone, let page, SourceLink.usesDouyinReader(page) {
++      showBrowser(page)
++      return
++    }
      focused = false
      cover = nil
      let token = CancelToken()
@@ -566,7 +570,7 @@ index 1b2027c..9586ceb 100644
            guard let thumb = probe.thumbnail else { return }
            Task {
              if let c = await ImageStore.shared.averageColor(thumb) {
-@@ -355,21 +379,29 @@ struct ComposerSheet: View {
+@@ -355,21 +383,29 @@ struct ComposerSheet: View {
              }
            }
          }
@@ -698,10 +702,10 @@ index 20d0213..52c97fb 100644
      default:
 diff --git a/apps/ios/Captae/Downloads/MediaBrowser.swift b/apps/ios/Captae/Downloads/MediaBrowser.swift
 new file mode 100644
-index 0000000..48e9c2f
+index 0000000..f063ddc
 --- /dev/null
 +++ b/apps/ios/Captae/Downloads/MediaBrowser.swift
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,582 @@
 +import Combine
 +import SwiftUI
 +import WebKit
@@ -716,11 +720,22 @@ index 0000000..48e9c2f
 +  @Environment(\.dismiss) private var dismiss
 +  @Environment(AppModel.self) private var model
 +  @Environment(\.scenePhase) private var scenePhase
-+  @StateObject private var page = MediaPage()
++  @StateObject private var page: MediaPage
 +  @State private var expanded = false
 +  @State private var selection: Set<URL> = []
 +  @State private var sending = false
 +  @State private var failure: String?
++
++  init(source: URL,
++       onDownload: @escaping @MainActor (URL, URL, String, String, String) throws -> Void,
++       onComputer: @escaping @MainActor () async throws -> Void,
++       onComplete: @escaping @MainActor () -> Void) {
++    self.source = source
++    self.onDownload = onDownload
++    self.onComputer = onComputer
++    self.onComplete = onComplete
++    _page = StateObject(wrappedValue: MediaPage(source: source))
++  }
 +
 +  var body: some View {
 +    NavigationStack {
@@ -795,12 +810,22 @@ index 0000000..48e9c2f
 +            expanded.toggle()
 +          } label: {
 +            HStack(spacing: 6) {
-+              Text("发现 \(page.items.count) 项媒体")
++              if page.album {
++                Text("作品图片 · \(page.items.count) 张")
++              } else {
++                Text("发现 \(page.items.count) 项媒体")
++              }
 +              Image(systemName: expanded ? "chevron.down" : "chevron.up")
 +            }
 +          }
 +          .font(.subheadline.weight(.medium))
 +          Spacer()
++          if expanded && page.album {
++            Button(selection.count == page.items.count ? "取消全选" : "全选") {
++              selection = selection.count == page.items.count ? [] : Set(page.items.map(\.url))
++            }
++            .font(.subheadline)
++          }
 +        }
 +        Button("重新查找", systemImage: "viewfinder") { page.scan(manual: true) }
 +          .font(.subheadline)
@@ -830,6 +855,8 @@ index 0000000..48e9c2f
 +          Label {
 +            if expanded || !selection.isEmpty {
 +              Text(selection.isEmpty ? "请选择要下载的媒体" : "下载所选 \(selection.count) 项到 iPhone")
++            } else if page.album {
++              Text("下载这 \(page.items.count) 张图片到 iPhone")
 +            } else {
 +              Text("下载\(first.label)到 iPhone")
 +            }
@@ -878,12 +905,19 @@ index 0000000..48e9c2f
 +
 +  private func download() {
 +    guard let address = page.address else { return }
-+    let items = selection.isEmpty ? Array(page.items.prefix(1)) : page.items.filter { selection.contains($0.url) }
++    let items: [WebMedia]
++    if !selection.isEmpty {
++      items = page.items.filter { selection.contains($0.url) }
++    } else {
++      items = page.album ? page.items : Array(page.items.prefix(1))
++    }
 +    guard !items.isEmpty else { return }
++    if page.album { selection = Set(items.map(\.url)) }
 +    var added = 0
 +    do {
 +      for item in items {
-+        let name = items.count == 1 ? page.title : "\(page.title) - \(added + 1)"
++        let index = page.items.firstIndex(where: { $0.url == item.url }) ?? added
++        let name = page.album ? "\(index + 1) - \(page.title)" : (items.count == 1 ? page.title : "\(page.title) - \(added + 1)")
 +        try onDownload(item.url, address, name, item.kind, page.userAgent)
 +        selection.remove(item.url)
 +        added += 1
@@ -924,6 +958,7 @@ index 0000000..48e9c2f
 +private final class MediaPage: NSObject, ObservableObject, WKNavigationDelegate {
 +  let webView: WKWebView
 +  @Published private(set) var items: [WebMedia] = []
++  @Published private(set) var album = false
 +  @Published private(set) var address: URL?
 +  @Published private(set) var loading = false
 +  @Published private(set) var scanning = false
@@ -931,25 +966,40 @@ index 0000000..48e9c2f
 +  @Published private(set) var navigationID = 0
 +  private(set) var title = ""
 +  private(set) var userAgent = ""
++  private let douyinReader: Bool
++  private var postID: String?
++  private var triedCanonical = false
 +
-+  override init() {
++  init(source: URL) {
++    let useDesktop = SourceLink.usesDouyinReader(source)
++    douyinReader = useDesktop
++    postID = SourceLink.douyinPost(source)?.lastPathComponent
 +    let config = WKWebViewConfiguration()
++    if useDesktop { config.defaultWebpagePreferences.preferredContentMode = .desktop }
 +    config.allowsInlineMediaPlayback = true
 +    config.websiteDataStore = .nonPersistent()
 +    webView = WKWebView(frame: .zero, configuration: config)
 +    super.init()
++    if useDesktop {
++      webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
++    }
 +    webView.navigationDelegate = self
 +    webView.allowsBackForwardNavigationGestures = true
 +  }
 +
 +  func load(_ url: URL) {
-+    webView.load(URLRequest(url: url))
++    let destination = douyinReader ? (SourceLink.douyinPost(url) ?? url) : url
++    webView.load(URLRequest(url: destination))
 +  }
 +
 +  func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
 +    // 留在网页内，防止分享页自动唤起其他 App。
-+    if action.targetFrame?.isMainFrame == false { return .allow }
++    if action.targetFrame?.isMainFrame == false {
++      let scheme = action.request.url?.scheme?.lowercased() ?? ""
++      return ["http", "https", "about", "data", "blob"].contains(scheme) ? .allow : .cancel
++    }
 +    guard let url = action.request.url, Self.isWebURL(url) else { return .cancel }
++    if douyinReader && ["apps.apple.com", "itunes.apple.com"].contains(url.host?.lowercased() ?? "") { return .cancel }
 +    if action.targetFrame == nil {
 +      if action.navigationType == .linkActivated { webView.load(action.request) }
 +      return .cancel
@@ -963,10 +1013,20 @@ index 0000000..48e9c2f
 +    scanning = false
 +    message = nil
 +    items = []
++    album = false
 +    address = nil
 +  }
 +
 +  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
++    if douyinReader, let current = webView.url, let canonical = SourceLink.douyinPost(current) {
++      if postID == nil { postID = canonical.lastPathComponent }
++      if !triedCanonical, current.host?.lowercased() != "www.douyin.com",
++         canonical.lastPathComponent == postID {
++        triedCanonical = true
++        load(canonical)
++        return
++      }
++    }
 +    loading = false
 +    address = webView.url
 +    scan()
@@ -1001,6 +1061,13 @@ index 0000000..48e9c2f
 +
 +  func scan(manual: Bool = false) {
 +    guard !scanning, let current = webView.url, Self.isWebURL(current) else { return }
++    if douyinReader {
++      guard let post = SourceLink.douyinPost(current), postID == nil || post.lastPathComponent == postID else {
++        items = []
++        message = "未进入原作品详情页，请重新载入或换一条公开作品链接。"
++        return
++      }
++    }
 +    scanning = true
 +    let revision = navigationID
 +    webView.evaluateJavaScript(Self.scanScript, in: nil, in: .defaultClient) { [weak self] result in
@@ -1013,6 +1080,7 @@ index 0000000..48e9c2f
 +        return
 +      }
 +      self.address = current
++      self.album = data["album"] as? Bool ?? false
 +      self.title = (data["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? current.host ?? "网页媒体"
 +      self.userAgent = data["ua"] as? String ?? ""
 +      self.items = candidates.compactMap { candidate in
@@ -1022,7 +1090,9 @@ index 0000000..48e9c2f
 +        let detail = [size, url.host ?? "", url.lastPathComponent].filter { !$0.isEmpty }.joined(separator: " · ")
 +        return WebMedia(url: url, kind: kind, label: label, detail: detail)
 +      }
-+      if self.items.isEmpty && (manual || self.message == nil && !self.loading) {
++      if self.items.isEmpty && self.douyinReader {
++        self.message = manual ? "没有找到这条作品的媒体。请检查网页是否需要登录或验证，再重新查找。" : "正在查找原作品。若需登录或验证，请先在网页内完成。"
++      } else if self.items.isEmpty && (manual || self.message == nil && !self.loading) {
 +        self.message = "暂未找到可下载的媒体。请播放视频或滑动图集，再重新查找。"
 +      } else if !self.items.isEmpty {
 +        self.message = nil
@@ -1052,6 +1122,56 @@ index 0000000..48e9c2f
 +      const label = (playing ? '正在播放的' : '') + names[kind];
 +      const size = width && height ? width + ' × ' + height : '';
 +      found.set(key, {url: key, kind, score, label, size});
++    }
++    // 图文详情页还会渲染推荐卡片、评论、登录二维码和轮播背景，只接收正文的图。
++    const host = location.hostname;
++    const dyHost = /(^|\.)(iesdouyin|douyin)\.com$/.test(host);
++    const noteID = location.pathname.match(/^\/(?:share\/)?(?:note|slides)\/(\d{6,24})\/?$/)?.[1];
++    const galleryRoot = noteID && document.querySelectorAll('main[data-e2e="note-detail"]')[0];
++    if (noteID && (dyHost || galleryRoot)) {
++      const result = () => ({
++        items: Array.from(found.values()).slice(0, 80).map((v,i) => ({...v, label: '图片 ' + (i+1)})),
++        album: true, title: document.title.replace(/\s*-\s*抖音\s*$/, '').trim().slice(0, 70), ua: navigator.userAgent,
++      });
++      if (galleryRoot) {
++        const owner = galleryRoot.querySelector('[data-e2e="feed-active-video"][data-e2e-vid]');
++        if (owner && owner.getAttribute('data-e2e-vid') !== noteID) return result();
++        const player = galleryRoot.querySelector('[data-e2e="player-container"]');
++        const slides = player?.querySelectorAll('.dySwiperSlide') ?? [];
++        for (const slide of slides) {
++          const image = slide.querySelector(':scope > div > img') ??
++            Array.from(slide.querySelectorAll('img')).find(img => {
++              try { return /(^|\.)(douyinpic|byteimg)\.com$/i.test(new URL(img.currentSrc || img.src).hostname); }
++              catch { return false; }
++            });
++          if (!image) continue;
++          const src = image.currentSrc || image.src || image.getAttribute('data-src');
++          if (!src || /\.douyinstatic\.com\//i.test(src) || /^data:|^blob:/i.test(src)) continue;
++          add(src, 'image', 100, image.naturalWidth, image.naturalHeight);
++        }
++        if (found.size) return result();
++      }
++      // 一些旧分享页直接声明图文数据。编号必须精确匹配，不能用推荐项补位。
++      for (const script of document.querySelectorAll('script:not([src])')) {
++        const text = script.textContent;
++        if (text.length > 6000000) continue;
++        const raw = text.match(/\b_ROUTER_DATA\s*=\s*(\{[\s\S]*\})\s*;?\s*$/)?.[1];
++        if (!raw) continue;
++        try {
++          const data = JSON.parse(raw.replace(/("aweme_id"\s*:\s*)(\d{16,24})(?=\s*[,}])/g,'$1"$2"'));
++          for (const route of Object.values(data?.loaderData ?? {})) {
++            const posts = route?.noteInfoRes?.item_list ?? route?.videoInfoRes?.item_list ?? [];
++            const post = posts.find(p => String(p?.aweme_id) === noteID);
++            if (!Array.isArray(post?.images)) continue;
++            for (const photo of post.images) {
++              const url = photo?.url_list?.find(u => typeof u === 'string' && u.toLowerCase().startsWith('https://'));
++              add(url,'image',100,photo?.width,photo?.height);
++            }
++            if (found.size) return result();
++          }
++        } catch {}
++      }
++      return result();
 +    }
 +    const players = [...document.querySelectorAll('video,audio')];
 +    const protectedContent = players.some(p => p.mediaKeys || p.webkitKeys);
@@ -1170,10 +1290,10 @@ index 0000000..48e9c2f
 +}
 diff --git a/apps/ios/Captae/Downloads/SourceLink.swift b/apps/ios/Captae/Downloads/SourceLink.swift
 new file mode 100644
-index 0000000..a466478
+index 0000000..306f89a
 --- /dev/null
 +++ b/apps/ios/Captae/Downloads/SourceLink.swift
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,64 @@
 +import Foundation
 +
 +enum LocalSubmissionError: LocalizedError {
@@ -1189,6 +1309,27 @@ index 0000000..a466478
 +}
 +
 +enum SourceLink {
++  static func isDouyin(_ url: URL) -> Bool {
++    guard isWeb(url), let host = url.host?.lowercased() else { return false }
++    return ["douyin.com", "www.douyin.com", "v.douyin.com", "m.douyin.com",
++            "iesdouyin.com", "www.iesdouyin.com"].contains(host)
++  }
++
++  // 仅将明确的图文和视频详情页转换为同一作品的桌面网页。短链让网站自己跳转。
++  static func douyinPost(_ url: URL) -> URL? {
++    guard isDouyin(url), url.host?.lowercased() != "v.douyin.com" else { return nil }
++    var parts = url.path.split(separator: "/").map(String.init)
++    if parts.first == "share" { parts.removeFirst() }
++    guard parts.count == 2, ["note", "slides", "video"].contains(parts[0]),
++          (6...24).contains(parts[1].count), parts[1].utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
++    let kind = parts[0] == "video" ? "video" : "note"
++    return URL(string: "https://www.douyin.com/\(kind)/\(parts[1])")
++  }
++
++  static func usesDouyinReader(_ url: URL) -> Bool {
++    isDouyin(url) && (url.host?.lowercased() == "v.douyin.com" || douyinPost(url) != nil)
++  }
++
 +  static func isWeb(_ url: URL) -> Bool {
 +    guard let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
 +          let host = url.host, !host.isEmpty else { return false }
@@ -1445,7 +1586,7 @@ index e1c9452..6ee38a3 100644
      guard let data = try? Data(contentsOf: url) else { return [] }
      return (try? JSONDecoder().decode([PendingDownload].self, from: data)) ?? []
 diff --git a/apps/ios/CaptaeShare/ShareRoot.swift b/apps/ios/CaptaeShare/ShareRoot.swift
-index d1e9766..86109db 100644
+index d1e9766..6029052 100644
 --- a/apps/ios/CaptaeShare/ShareRoot.swift
 +++ b/apps/ios/CaptaeShare/ShareRoot.swift
 @@ -1,4 +1,4 @@
@@ -1471,7 +1612,7 @@ index d1e9766..86109db 100644
  
    var body: some View {
      // 系统把扩展放在它自己的一张 sheet 里，卡片直接画在里面（再弹一张 sheet 会叠成两层）
-@@ -54,32 +54,42 @@ struct ShareRoot: View {
+@@ -54,32 +54,46 @@ struct ShareRoot: View {
        noLink = true
        return
      }
@@ -1481,6 +1622,10 @@ index d1e9766..86109db 100644
 +      return
 +    }
      content = ShareCardContent(url: url)
++    if let page = URL(string: url), SourceLink.usesDouyinReader(page) {
++      content = ShareCardContent(url: url, reading: false, needsBrowser: true)
++      return
++    }
      do {
        let core = try Self.openCore()
        let p = try await core.probe(url: url, cancel: token)

@@ -73,9 +73,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
-      - name: Open an offline webpage on an iPhone 16 Pro Max simulator
+      - name: Open an offline webpage with four gallery pictures on an iPhone 16 Pro Max simulator
         run: bash test-simulator.sh
-        timeout-minutes: 12
+        timeout-minutes: 20
       - name: Save simulator preview
         if: always() && hashFiles('smoke/browser.png') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

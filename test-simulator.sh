@@ -16,26 +16,48 @@ xcodebuild -quiet -project apps/ios/Captae.xcodeproj -scheme Captae \
   -configuration Release -sdk iphonesimulator -destination "id=$device" \
   -derivedDataPath "$tmp/derived" CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= ARCHS=arm64 \
-  MARKETING_VERSION=0.3.1 CURRENT_PROJECT_VERSION=2 build
+  MARKETING_VERSION=0.3.2 CURRENT_PROJECT_VERSION=3 build
 xcrun simctl bootstatus "$device" -b
 app="$tmp/derived/Build/Products/Release-iphonesimulator/Captae.app"
 xcrun simctl install "$device" "$app"
 bundle=app.captae.mobile
 data="$(xcrun simctl get_app_container "$device" "$bundle" data)"
 queue="$data/Library/Application Support/Captae"
-mkdir -p "$queue" "$root/smoke" "$tmp/site"
-cat > "$tmp/site/index.html" <<'HTML'
+mkdir -p "$queue" "$root/smoke" "$tmp/site/note/9000001"
+cat > "$tmp/site/note/9000001/index.html" <<'HTML'
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Media selection test</title>
-<meta property="og:image" content="/cover.jpg">
-<meta property="og:video" content="/clip.mp4">
-<h2>Local media selection test</h2>
+<meta charset="utf-8">
+<title>图文识别测试</title>
+<meta property="og:image" content="/unrelated.jpg">
+<style>body{font:17px system-ui;margin:24px;color:#263340}section{display:grid;grid-template-columns:1fr 1fr;gap:10px}img{width:100%;border-radius:12px}p{color:#516477;font-size:14px}</style>
+<main data-e2e="note-detail"><h2>图文识别测试</h2><p>本机测试页面 · 四张示例图片</p>
+<section data-e2e="player-container"></section>
+<aside data-e2e="feed-active-video" data-e2e-vid="9000001"><img hidden src="/a.png?related"></aside>
+</main>
+<script>
+setTimeout(() => {
+  for (const key of 'abcd') {
+    document.querySelector('section').insertAdjacentHTML('beforeend',
+      '<div class="dySwiperSlide"><div><img src="/'+key+'.png"><div><img hidden src="/a.png?deco"></div></div></div>');
+  }
+},900);
+</script>
 HTML
+python3 - "$tmp/site" <<'PY'
+from pathlib import Path
+import sys, zlib, struct
+def chunk(t, data):
+    return struct.pack('>I',len(data)) + t + data + struct.pack('>I',zlib.crc32(t+data))
+for key, color in zip('abcd', ['A9CEEC','EED5A3','93CBB7','BCB6ED']):
+    header = struct.pack('>2I5B',360,440,8,2,0,0,0)
+    pixels = (b'\0'+bytes.fromhex(color)*360)*440
+    Path(sys.argv[1],key+'.png').write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(pixels))+chunk(b'IEND',b''))
+PY
 python3 -u -m http.server 18575 --bind 127.0.0.1 --directory "$tmp/site" > "$tmp/http.log" 2>&1 &
 server=$!
 trap 'kill "$server" 2>/dev/null || true; xcrun simctl shutdown "$device" || true' EXIT
 cat > "$queue/outbox.json" <<'JSON'
-[{"id":"B43704F2-B82E-465C-8084-DF76642402CF","url":"http://127.0.0.1:18575/index.html","target":"phone","audioOnly":false,"computerOnly":false,"needsBrowser":true,"createdAt":800000000}]
+[{"id":"B43704F2-B82E-465C-8084-DF76642402CF","url":"http://127.0.0.1:18575/note/9000001/","target":"phone","audioOnly":false,"computerOnly":false,"needsBrowser":true,"createdAt":800000000}]
 JSON
 # When a simulator has an App Group, the app reads the shared queue instead.
 group="$(xcrun simctl get_app_container "$device" "$bundle" group.app.captae.mobile 2>/dev/null || true)"
@@ -44,7 +66,7 @@ if [[ -n "$group" && -d "$group" ]]; then
 fi
 xcrun simctl launch "$device" "$bundle" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
 for attempt in {1..25}; do
-  if grep -q 'GET /index.html HTTP/1.1" 200' "$tmp/http.log"; then break; fi
+  if grep -q 'GET /note/9000001/ HTTP/1.1" 200' "$tmp/http.log"; then break; fi
   sleep 1
 done
 # A cold WebKit process may finish loading the page before the first scan returns.
@@ -79,7 +101,7 @@ for attempt in {1..7}; do
 done
 sips -Z 1050 "$tmp/browser.png" --out "$root/smoke/browser.png"
 cat "$tmp/http.log"
-grep -q 'GET /index.html HTTP/1.1" 200' "$tmp/http.log"
+grep -q 'GET /note/9000001/ HTTP/1.1" 200' "$tmp/http.log"
 test "$detected" -eq 1
 
 # Relaunch with a second queued item. Save the fixture to Files in this throwaway simulator.
@@ -113,4 +135,4 @@ sleep 3
 xcrun simctl io "$device" screenshot "$tmp/downloads.png"
 sips -Z 1050 "$tmp/downloads.png" --out "$root/smoke/downloads.png"
 cat "$tmp/http.log"
-test "$(grep -c 'GET /index.html HTTP/1.1" 200' "$tmp/http.log")" -eq 1
+test "$(grep -c 'GET /note/9000001/ HTTP/1.1" 200' "$tmp/http.log")" -eq 1

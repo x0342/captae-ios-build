@@ -33,7 +33,7 @@ xcodebuild -quiet -project apps/ios/Captae.xcodeproj -scheme Captae \
   -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
   -derivedDataPath "$build_dir/derived" CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= ARCHS=arm64 \
-  MARKETING_VERSION=0.3.1 CURRENT_PROJECT_VERSION=2 build
+  MARKETING_VERSION=0.3.2 CURRENT_PROJECT_VERSION=3 build
 
 mkdir -p "$build_dir/Payload" "$root/dist"
 app="$build_dir/Payload/Captae.app"
@@ -61,6 +61,6 @@ for bundle in "$app" "$extension"; do
 done
 codesign --verify --deep --strict "$app"
 
-ipa=Captae-PhoneFirst-0.3.1-arm64.ipa
+ipa=Captae-PhoneFirst-0.3.2-arm64.ipa
 (cd "$build_dir" && /usr/bin/zip -q -y -r "$root/dist/$ipa" Payload)
 (cd "$root/dist" && unzip -tq "$ipa" && shasum -a 256 "$ipa" > "$ipa.sha256")
