@@ -199,10 +199,34 @@ index 2a58a86..951cf5b 100644
                                  j.untitled = false;
                              }
 diff --git a/crates/captae-mobile/src/lib.rs b/crates/captae-mobile/src/lib.rs
-index 3b02378..5bb6c51 100644
+index 3b02378..e063c15 100644
 --- a/crates/captae-mobile/src/lib.rs
 +++ b/crates/captae-mobile/src/lib.rs
-@@ -171,12 +171,12 @@ async fn probe_inner(core: Core, platform: Platform, url: String) -> Result<Mobi
+@@ -160,6 +160,23 @@ impl MobileCore {
+     }
+ }
+ 
++// 保留完整的分享链接用于本机记录，跨站请求仅提供来源站点。
++fn media_referer(page: &str, media: &str) -> Option<String> {
++    let mut source = url::Url::parse(page).ok()?;
++    let dest = url::Url::parse(media).ok()?;
++    if !matches!(source.scheme(), "http" | "https") || !matches!(dest.scheme(), "http" | "https")
++        || !source.username().is_empty() || source.password().is_some()
++        || (source.scheme() == "https" && dest.scheme() == "http") {
++        return None;
++    }
++    source.set_fragment(None);
++    if source.origin() != dest.origin() {
++        source.set_query(None);
++        source.set_path("/");
++    }
++    Some(source.to_string())
++}
++
+ /// 读取信息（在 Runtime 里跑）
+ async fn probe_inner(core: Core, platform: Platform, url: String) -> Result<MobileProbe, MobileError> {
+     let url = detect::canonical(&url);
+@@ -171,17 +188,27 @@ async fn probe_inner(core: Core, platform: Platform, url: String) -> Result<Mobi
          let p = captae_core::probe::probe(&tools, &http, &url, &headers).await.map_err(|e| fail(e, &url))?;
          return Ok(p.into());
      }
@@ -221,7 +245,34 @@ index 3b02378..5bb6c51 100644
      let Some(first) = found.media.first().cloned() else {
          return Err(fail(errors::coded("unsupported_here", tr!("这个网页里没有直接写着的视频地址，要在电脑上下载")), &url));
      };
-@@ -259,6 +259,32 @@ impl MobileCore {
++    if let Some(mime_kind) = found.direct {
++        // 服务器已确认这是媒体文件，即使 URL 没有后缀也无需交给网页解析器。
++        let mut p: MobileProbe = captae_core::probe::ProbeInfo::default().into();
++        p.kind = format!("direct-{mime_kind}");
++        p.resolved_url = Some(first);
++        p.media_urls = found.media;
++        return Ok(p);
++    }
+     let mut h = std::collections::BTreeMap::new();
+-    h.insert("Referer".to_string(), url.clone());
++    if let Some(r) = media_referer(&url, &first) {
++        h.insert("Referer".to_string(), r);
++    }
+     let p = captae_core::probe::probe(&tools, &http, &first, &h).await.map_err(|e| fail(e, &first))?;
+     let mut p: MobileProbe = p.into();
+     if found.title.is_some() {
+@@ -240,8 +267,8 @@ impl MobileCore {
+         let prefs = self.prefs();
+         let page_link = detect::detect(&url).is_some_and(|d| d.kind == Kind::Page);
+         let mut headers = std::collections::BTreeMap::new();
+-        if let Some(p) = o.page_url.as_ref().filter(|p| !p.is_empty()) {
+-            headers.insert("Referer".to_string(), p.clone());
++        if let Some(r) = o.page_url.as_deref().and_then(|p| media_referer(p, &url)) {
++            headers.insert("Referer".to_string(), r);
+         }
+         let req = AddRequest {
+             url: url.clone(),
+@@ -259,6 +286,34 @@ impl MobileCore {
          Ok(MobileJob::from(&j))
      }
  
@@ -241,7 +292,9 @@ index 3b02378..5bb6c51 100644
 +            ..Default::default()
 +        };
 +        if !page_url.is_empty() {
-+            req.headers.insert("Referer".into(), page_url.clone());
++            if let Some(r) = media_referer(&page_url, &req.url) {
++                req.headers.insert("Referer".into(), r);
++            }
 +            req.page_url = Some(page_url);
 +        }
 +        if !user_agent.trim().is_empty() {
@@ -255,10 +308,18 @@ index 3b02378..5bb6c51 100644
      pub fn jobs(&self) -> Vec<MobileJob> {
          let mut v: Vec<MobileJob> = self.core.jobs().iter().map(MobileJob::from).collect();
 diff --git a/crates/captae-mobile/src/page.rs b/crates/captae-mobile/src/page.rs
-index 4ef7541..6aeaf0d 100644
+index 4ef7541..e9ca9a3 100644
 --- a/crates/captae-mobile/src/page.rs
 +++ b/crates/captae-mobile/src/page.rs
-@@ -41,7 +41,11 @@ fn add(media: &mut Vec<String>, u: String) {
+@@ -17,6 +17,7 @@ pub struct Found {
+     pub title: Option<String>,
+     /// 媒体地址，按在网页里出现的顺序，og:video 排最前
+     pub media: Vec<String>,
++    pub direct: Option<&'static str>,
+ }
+ 
+ /// 把网页里转义过的地址还原（JSON 里的 `\/`、`/`，HTML 的 `&amp;`）
+@@ -41,7 +42,11 @@ fn add(media: &mut Vec<String>, u: String) {
  }
  
  /// 从 HTML 里找标题和媒体地址
@@ -271,7 +332,7 @@ index 4ef7541..6aeaf0d 100644
      static OG_VIDEO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<meta[^>]+(?:property|name)\s*=\s*["']og:video(?::secure_url|:url)?["'][^>]*content\s*=\s*["']([^"']+)["']"#).unwrap());
      static OG_VIDEO2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*(?:property|name)\s*=\s*["']og:video(?::secure_url|:url)?["']"#).unwrap());
      static OG_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<meta[^>]+(?:property|name)\s*=\s*["']og:title["'][^>]*content\s*=\s*["']([^"']+)["']"#).unwrap());
-@@ -51,6 +55,8 @@ pub fn extract(html: &str, base: &Url) -> Found {
+@@ -51,6 +56,8 @@ pub fn extract(html: &str, base: &Url) -> Found {
      // 脚本、JSON 里的完整地址
      static ABS: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)(?:https?:)?//[^\s"'<>()\\]+?\.(?:{EXTS})(?:\?[^\s"'<>\\]*)?"#)).unwrap());
  
@@ -280,7 +341,7 @@ index 4ef7541..6aeaf0d 100644
      let mut media: Vec<String> = vec![];
      // og:video 也可能是播放器页面（不是媒体），只留扩展名像媒体的
      let looks_media = |s: &str| captae_core::detect::detect(s).is_some_and(|d| d.kind != captae_core::detect::Kind::Page);
-@@ -61,6 +67,24 @@ pub fn extract(html: &str, base: &Url) -> Found {
+@@ -61,6 +68,24 @@ pub fn extract(html: &str, base: &Url) -> Found {
              }
          }
      }
@@ -300,17 +361,18 @@ index 4ef7541..6aeaf0d 100644
 +        if media.len() > 1 {
 +            media.clear();
 +        }
-+        return Found { title, media };
++        return Found { title, media, direct: None };
 +    }
      let un = unescape(html);
      for c in ATTR.captures_iter(&un) {
          if let Some(u) = resolve(base, &c[1]) {
-@@ -72,20 +96,20 @@ pub fn extract(html: &str, base: &Url) -> Found {
+@@ -72,27 +97,34 @@ pub fn extract(html: &str, base: &Url) -> Found {
              add(&mut media, u);
          }
      }
 -    let title = OG_TITLE.captures(html).map(|c| html_text(&c[1])).or_else(|| TITLE.captures(html).map(|c| html_text(&c[1]))).filter(|t| !t.is_empty());
-     Found { title, media }
+-    Found { title, media }
++    Found { title, media, direct: None }
  }
  
  /// 读网页、找媒体地址。网页地址本身回的就是媒体（没有扩展名的直链）时，媒体就是它自己
@@ -329,7 +391,23 @@ index 4ef7541..6aeaf0d 100644
      let status = resp.status().as_u16();
      if !(200..300).contains(&status) {
          return Err(captae_core::errors::http_status(status, url).into());
-@@ -101,7 +125,7 @@ pub async fn scan(http: &captae_core::net::HttpClient, url: &str) -> anyhow::Res
+     }
+     let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+-    if ct.starts_with("video/") || ct.starts_with("audio/") || ct.contains("mpegurl") {
+-        return Ok(Found { title: None, media: vec![url.to_string()] });
++    let direct = match ct.split(';').next().unwrap_or("").trim() {
++        c if c.contains("mpegurl") => Some("hls"),
++        c if c.starts_with("video/") => Some("video"),
++        c if c.starts_with("audio/") => Some("audio"),
++        "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/avif" => Some("image"),
++        _ => None,
++    };
++    if direct.is_some() {
++        return Ok(Found { title: None, media: vec![url.to_string()], direct });
+     }
+     let mut body: Vec<u8> = vec![];
+     while body.len() < MAX_HTML {
+@@ -101,7 +133,7 @@ pub async fn scan(http: &captae_core::net::HttpClient, url: &str) -> anyhow::Res
              None => break,
          }
      }
@@ -338,7 +416,7 @@ index 4ef7541..6aeaf0d 100644
  }
  
  #[cfg(test)]
-@@ -120,7 +144,7 @@ mod tests {
+@@ -120,7 +152,7 @@ mod tests {
              <script>var c={"hls":"https:\/\/cdn.example.com\/live\/index.m3u8","dup":"https://cdn.example.com/v/clip.mp4?x=1&y=2"};</script>
              <img src="poster.jpg"><a href="mailto:a@b.mp4">x</a>
              </body></html>"#;
@@ -347,7 +425,7 @@ index 4ef7541..6aeaf0d 100644
          assert_eq!(f.title.as_deref(), Some("一段 演示 & 测试"));
          assert_eq!(
              f.media,
-@@ -133,9 +157,21 @@ mod tests {
+@@ -133,9 +165,21 @@ mod tests {
          );
      }
  
@@ -366,8 +444,9 @@ index 4ef7541..6aeaf0d 100644
      #[test]
      fn nothing_found() {
 -        let f = extract("<html><title>空</title><img src=a.png></html>", &Url::parse("https://example.com/").unwrap());
+-        assert_eq!(f, Found { title: Some("空".into()), media: vec![] });
 +        let f = extract("<html><title>空</title><img src=a.png></html>", &Url::parse("https://example.com/").unwrap(), false);
-         assert_eq!(f, Found { title: Some("空".into()), media: vec![] });
++        assert_eq!(f, Found { title: Some("空".into()), media: vec![], direct: None });
      }
  }
 diff --git a/crates/captae-mobile/src/remote/convert.rs b/crates/captae-mobile/src/remote/convert.rs
@@ -383,7 +462,7 @@ index 01465c2..b98f5df 100644
          engine: s(v, "eng"),
          format: s(v, "fmt"),
 diff --git a/crates/captae-mobile/src/tests.rs b/crates/captae-mobile/src/tests.rs
-index f0098eb..c329163 100644
+index f0098eb..8ffb8c7 100644
 --- a/crates/captae-mobile/src/tests.rs
 +++ b/crates/captae-mobile/src/tests.rs
 @@ -119,8 +119,7 @@ fn ios_store_rules() {
@@ -396,7 +475,7 @@ index f0098eb..c329163 100644
      // 完整版收下（之后交给 yt-dlp，现在 iOS 上没有，任务会失败成 tool）
      let d2 = tempfile::tempdir().unwrap();
      let full = open(d2.path(), Platform::IosFull, "");
-@@ -139,6 +138,25 @@ fn ios_store_rules() {
+@@ -139,6 +138,28 @@ fn ios_store_rules() {
      }
  }
  
@@ -413,10 +492,13 @@ index f0098eb..c329163 100644
 +        assert_eq!(job.page_url.as_deref(), Some(page));
 +        let request = m.core.job(job.id).unwrap().req;
 +        assert_eq!(request.headers["User-Agent"], "Test");
-+        assert_eq!(request.headers["Referer"], page);
++        assert!(!request.headers.contains_key("Referer"));
 +    }
 +    assert!(m.add_web_media("blob:https://example.test/2".into(), page.into(), String::new(), "video".into(), String::new()).is_err());
 +    assert!(m.add_web_media(url.into(), page.into(), String::new(), "other".into(), String::new()).is_err());
++    let source = "https://example.test/post/2?share=example#section";
++    assert_eq!(media_referer(source, "https://cdn.example.test/a").as_deref(), Some("https://example.test/"));
++    assert_eq!(media_referer(source, "https://example.test/v").as_deref(), Some("https://example.test/post/2?share=example"));
 +}
 +
  /// 上架版读网页：找到网页里写着的 M3U8，信息是它的，标题用网页的
