@@ -11,12 +11,12 @@ print(runtime["identifier"])
 ')"
 device="$(xcrun simctl create "Captae UI test" com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro-Max "$runtime")"
 echo "Testing iPhone 16 Pro Max on $runtime"
-xcrun simctl boot "$device"
 xcodebuild -quiet -project apps/ios/Captae.xcodeproj -scheme Captae \
   -configuration Release -sdk iphonesimulator -destination "id=$device" \
   -derivedDataPath "$tmp/derived" CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= ARCHS=arm64 \
-  MARKETING_VERSION=0.3.2 CURRENT_PROJECT_VERSION=3 build
+  MARKETING_VERSION=0.3.3 CURRENT_PROJECT_VERSION=4 build
+xcrun simctl boot "$device"
 xcrun simctl bootstatus "$device" -b
 app="$tmp/derived/Build/Products/Release-iphonesimulator/Captae.app"
 xcrun simctl install "$device" "$app"
@@ -40,7 +40,7 @@ setTimeout(() => {
     document.querySelector('section').insertAdjacentHTML('beforeend',
       '<div class="dySwiperSlide"><div><img src="/'+key+'.png"><div><img hidden src="/a.png?deco"></div></div></div>');
   }
-},900);
+},2200);
 </script>
 HTML
 python3 - "$tmp/site" <<'PY'
