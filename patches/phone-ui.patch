@@ -1,0 +1,1384 @@
+diff --git a/apps/ios/Captae/App/AppModel+Local.swift b/apps/ios/Captae/App/AppModel+Local.swift
+index 7ff71d5..92b80e5 100644
+--- a/apps/ios/Captae/App/AppModel+Local.swift
++++ b/apps/ios/Captae/App/AppModel+Local.swift
+@@ -16,16 +16,6 @@ struct AppNotice: Identifiable, Hashable {
+   var text: String
+ }
+ 
+-/// 输入卡发送以后的结果
+-enum SubmitOutcome {
+-  /// 交给核心开始下了
+-  case added
+-  /// 上架版：这个网站要在电脑上下，存进了待发列表
+-  case heldForComputer(site: String?)
+-  /// 去向是电脑：存进了待发列表，等电脑上线
+-  case waitingComputer
+-}
+-
+ extension AppModel {
+   private static let log = Logger(subsystem: "app.captae.mobile", category: "core")
+   /// 一页素材几条（Debug 包可以用启动参数 `-captaePageSize <条数>` 调小，测翻页）
+@@ -137,6 +127,9 @@ extension AppModel {
+       id: id, title: p.title ?? Self.shortLink(p.url), src: Self.shortLink(p.url),
+       url: p.url, eng: .ytDlp, fmt: "", thumb: p.thumb, audio: p.audioOnly, state: .queue, phase: .probe,
+       fail: p.site.map { Failure(code: .unsupportedHere, message: "", site: $0) })
++    if p.needsBrowser == true {
++      return DownloadItem(job: job, placement: .phone, hold: .browser)
++    }
+     if computer != nil {
+       return DownloadItem(job: job, placement: .computer, hold: .waitingComputer)
+     }
+@@ -150,44 +143,62 @@ extension AppModel {
+ 
+   // MARK: 待发列表
+ 
+-  /// 分享扩展存的：去向是手机的交给核心（上架版遇到只能在电脑上下的网站，标成只能在电脑上下、留着）；
+-  /// 去向是电脑的、只能在电脑上下的：配对过电脑就走 RemoteHub 的 send（离线进它的「等电脑上线」），没配对的留着
++  /// 只向电脑发送用户选定的任务。旧版强制改去向的网页可在手机重新打开。
+   func takeOutbox() {
+     guard let core else { return }
+-    defer { sendOutboxToComputer() }
++    let existing = Set(outbox.map(\.id))
+     var failures: [String] = []
+-    let left = Outbox.update { list in
+-      list = list.filter { p in
+-        guard p.target == .phone, !p.computerOnly else { return true }
++    outbox = Outbox.update { list in
++      list = list.compactMap { original -> PendingDownload? in
++        var p = original
++        if p.computerOnly {
++          p.target = .phone
++          p.computerOnly = false
++          p.needsBrowser = true
++        }
++        guard p.target == .phone, p.needsBrowser != true else { return p }
+         do {
+           _ = try core.add(
+             o: AddOptions(url: p.url, quality: p.quality, format: nil, audioOnly: p.audioOnly, pageUrl: p.pageURL, pageTitle: p.pageURL == nil ? nil : p.title))
+-          return false
+-        } catch MobileError.Failed(let f) where f.code == "unsupported_here" {
+-          return true
++          return nil
++        } catch MobileError.Failed(let f) where ["unsupported_here", "probe_first"].contains(f.code) {
++          p.needsBrowser = true
++          return p
+         } catch {
+           failures.append(error.localizedDescription)
+-          return false
++          p.needsBrowser = true
++          return p
+         }
+       }
+-      for i in list.indices where list[i].target == .phone { list[i].computerOnly = true }
+     }
+-    outbox = left
+     rebuildItems(animated: true)
++    sendOutboxToComputer()
+     if let first = failures.first {
+       notice = AppNotice(title: String(localized: "有一条分享进来的链接没能开始"), text: first)
++    } else if let next = outbox.first(where: { $0.needsBrowser == true && !existing.contains($0.id) }),
++              composer == nil, detail == nil, pairing == nil, !manageComputers, share == nil {
++      openWebTask(next)
+     }
+   }
+ 
++  private func openWebTask(_ pending: PendingDownload) {
++    tab = .downloads
++    if scope == .computer { scope = .all }
++    composer = ComposerSession(text: pending.pageURL ?? pending.url, target: .phone, pendingID: pending.id, openBrowser: true)
++  }
++
+   /// 待发列表里要交给电脑的，配对过电脑就交给 RemoteHub（它负责在线就发、离线排队）
+   func sendOutboxToComputer() {
+-    guard hub != nil, computer != nil else { return }
+-    let toSend = outbox.filter { $0.target == .computer || $0.computerOnly }
++    guard hub != nil, computer != nil, !sendingOutbox else { return }
++    let toSend = outbox.filter { $0.target == .computer && !$0.computerOnly && $0.needsBrowser != true }
+     guard !toSend.isEmpty else { return }
++    sendingOutbox = true
+     Task {
++      defer { sendingOutbox = false }
+       for p in toSend {
+         do {
+-          try await sendToComputer(url: p.pageURL ?? p.url, title: p.title, quality: p.quality, audioOnly: p.audioOnly)
++          guard outbox.contains(where: { $0.id == p.id }) else { continue }
++          guard try await sendToComputer(url: p.pageURL ?? p.url, title: p.title, quality: p.quality, audioOnly: p.audioOnly) else { break }
+           outbox = Outbox.update { $0.removeAll { $0.id == p.id } }
+         } catch {
+           notice = AppNotice(title: String(localized: "没能发到电脑"), text: error.localizedDescription)
+@@ -206,52 +217,71 @@ extension AppModel {
+ 
+   func dropPending(_ item: DownloadItem) {
+     guard let p = pending(for: item) else { return }
+-    outbox = Outbox.update { $0.removeAll { $0.id == p.id } }
++    finishPending(p.id)
++  }
++
++  func finishPending(_ id: UUID?) {
++    guard let id else { return }
++    outbox = Outbox.update { $0.removeAll { $0.id == id } }
+     rebuildItems(animated: true)
+   }
+ 
+   // MARK: 加任务（输入卡）
+ 
+-  /// 读取信息（可以用 `token` 取消），读到了就加进核心。上架版遇到 YouTube 这类网站存进待发列表
+-  func submit(url raw: String, target: Placement, format: FormatChoice, token: CancelToken, onProbe: (MobileProbe) -> Void)
+-    async throws -> SubmitOutcome
++  func submit(url: String, target: Placement, format: FormatChoice, token: CancelToken, onProbe: (MobileProbe) -> Void)
++    async throws
+   {
+-    let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+     if target == .computer {
+-      // 配对过：交给 RemoteHub（在线就发，离线进「等电脑上线」）；没配对：存进待发列表，配对以后发过去
+-      if try await sendToComputer(url: url, quality: format.quality, format: format.format, audioOnly: format.audioOnly) {
+-        return .waitingComputer
+-      }
+-      hold(PendingDownload(url: url, target: .computer, quality: format.quality, audioOnly: format.audioOnly))
+-      return .waitingComputer
+-    }
+-    guard let core else {
+-      throw MobileError.Failed(detail: MobileFailure(code: "unknown", message: coreError ?? "", action: "none", raw: "", site: nil, reason: nil, brief: nil, startsAt: nil))
+-    }
+-    do {
+-      let probe = try await core.probe(url: url, cancel: token)
+-      onProbe(probe)
+-      let media = probe.resolvedUrl ?? url
+-      let job = try core.add(
+-        o: AddOptions(
+-          url: media, quality: format.quality, format: format.format, audioOnly: format.audioOnly,
+-          pageUrl: probe.resolvedUrl == nil ? nil : url, pageTitle: probe.resolvedUrl == nil ? nil : probe.title))
+-      apply(.job(job))
+-      return .added
+-    } catch MobileError.Failed(let f) where f.code == "unsupported_here" {
+-      // 上架版：这个网站要在电脑上下。配对过就直接发给电脑，没配对存着
+-      if try await sendToComputer(url: url, quality: format.quality, format: format.format, audioOnly: format.audioOnly) {
+-        return .heldForComputer(site: f.site)
++      let sent = try await sendToComputer(url: url, quality: format.quality, format: format.format, audioOnly: format.audioOnly)
++      if !sent {
++        hold(PendingDownload(url: url, target: .computer, quality: format.quality, audioOnly: format.audioOnly))
+       }
+-      hold(PendingDownload(url: url, site: f.site, target: .computer, quality: format.quality, audioOnly: format.audioOnly, computerOnly: true))
+-      return .heldForComputer(site: f.site)
++      return
+     }
++    guard let core else { throw LocalSubmissionError.unavailable }
++    let probe = try await core.probe(url: url, cancel: token)
++    try Task.checkCancellation()
++    onProbe(probe)
++    let job = try core.add(
++      o: AddOptions(
++        url: probe.resolvedUrl ?? url, quality: format.quality, format: format.format, audioOnly: format.audioOnly,
++        pageUrl: probe.resolvedUrl == nil ? nil : url, pageTitle: probe.resolvedUrl == nil ? nil : probe.title))
++    apply(.job(job))
++  }
++
++  func downloadFromPage(_ media: URL, page: URL, title: String, kind: String, userAgent: String) throws {
++    guard let core else { throw LocalSubmissionError.unavailable }
++    guard SourceLink.isWeb(media), SourceLink.isWeb(page) else { throw LocalSubmissionError.invalidLink }
++    let job = try core.addWebMedia(
++      url: media.absoluteString, pageUrl: page.absoluteString, title: title, kind: kind, userAgent: userAgent)
++    apply(.job(job))
+   }
+ 
+   // MARK: 任务操作
+ 
+   /// 任务卡、详情、长按菜单上的操作
+   func perform(_ action: JobCardAction, on item: DownloadItem) {
++    if item.hold == .browser, let p = pending(for: item) {
++      switch action {
++      case .open, .note, .moveToPhone: openWebTask(p)
++      case .cancel: dropPending(item)
++      case .copyLink: UIPasteboard.general.string = p.pageURL ?? p.url
++      case .moveToComputer:
++        outbox = Outbox.update { list in
++          guard let index = list.firstIndex(where: { $0.id == p.id }) else { return }
++          list[index].target = .computer
++          list[index].needsBrowser = false
++        }
++        rebuildItems(animated: true)
++        sendOutboxToComputer()
++      default: break
++      }
++      return
++    }
++    if case .moveToPhone = action, item.placement == .phone, item.job.state == .failed {
++      composer = ComposerSession(text: item.job.sourcePage ?? item.job.url, target: .phone, openBrowser: true)
++      return
++    }
+     if case .open = action {
+       detail = item
+       return
+@@ -260,7 +290,7 @@ extension AppModel {
+       // 手机上的交给电脑：发过去（离线进「等电脑上线」），手机上这一条取消掉
+       Task {
+         do {
+-          guard try await sendToComputer(url: item.job.url, title: item.job.untitled ? nil : item.job.title, quality: nil, audioOnly: item.job.audio) else { return }
++          guard try await sendToComputer(url: item.job.sourcePage ?? item.job.url, title: item.job.untitled ? nil : item.job.title, quality: nil, audioOnly: item.job.audio) else { return }
+           if item.hold == nil { try? core?.action(id: item.job.id, action: item.job.state.isActive ? .cancel : .remove) } else { dropPending(item) }
+         } catch {
+           notice = AppNotice(title: String(localized: "没能发到电脑"), text: error.localizedDescription)
+diff --git a/apps/ios/Captae/App/AppModel+Remote.swift b/apps/ios/Captae/App/AppModel+Remote.swift
+index a16e5c3..12de6da 100644
+--- a/apps/ios/Captae/App/AppModel+Remote.swift
++++ b/apps/ios/Captae/App/AppModel+Remote.swift
+@@ -202,6 +202,11 @@ extension AppModel {
+     do {
+       let d = try await hub.pairQr(text: text)
+       paired(d)
++    } catch MobileError.Failed(let failure) {
++      let message = failure.code == "unreachable"
++        ? String(localized: "手机无法访问电脑。请确认两台设备的网络互通、Captae 已开启手机连接，并检查本地网络权限和 VPN。")
++        : failure.message
++      notice = AppNotice(title: String(localized: "没能配对"), text: message)
+     } catch {
+       notice = AppNotice(title: String(localized: "没能配对"), text: error.localizedDescription)
+     }
+@@ -221,6 +226,8 @@ extension AppModel {
+       let d = try await hub.pairCode(host: host, port: target.port, digits: digits)
+       paired(d)
+       return nil
++    } catch MobileError.Failed(let failure) {
++      return failure.message
+     } catch {
+       return error.localizedDescription
+     }
+diff --git a/apps/ios/Captae/App/AppModel.swift b/apps/ios/Captae/App/AppModel.swift
+index 61d73a0..bc19fca 100644
+--- a/apps/ios/Captae/App/AppModel.swift
++++ b/apps/ios/Captae/App/AppModel.swift
+@@ -68,12 +68,15 @@ enum ManageRoute: Hashable {
+ struct ComposerSession: Identifiable, Hashable {
+   var id = UUID()
+   var text = ""
+-  /// 打开时选的去向；为空时按默认规则（电脑在线 → 电脑，否则手机）
++  /// 新链接默认在本机处理，用户可以显式指定去向。
+   var target: Placement?
+   /// 点了发送、正在读取视频信息（2.6 的流光）
+   var reading = false
+   /// 保存成什么（下载页空状态里内嵌的输入卡选好了带过来）
+   var format: FormatChoice = .best
++  /// 原分享任务仅在用户成功添加后才移除。
++  var pendingID: UUID?
++  var openBrowser = false
+ }
+ 
+ /// 把电脑上的素材存到手机：走到哪了（计划 3.3，局域网下载，支持断点续传）。
+@@ -186,6 +189,7 @@ final class AppModel {
+   /// 待发列表里的（等电脑上线、只能在电脑上下的），和它们在列表里用的 id
+   var outbox: [PendingDownload] = []
+   var outboxIDs: [UUID: JobID] = [:]
++  var sendingOutbox = false
+   /// 素材库：这台手机上一共几条（分页用）、现在看的类型
+   var phoneAssetTotal = 0
+   var libraryKind: KindFilter = .all
+diff --git a/apps/ios/Captae/App/RootTabs.swift b/apps/ios/Captae/App/RootTabs.swift
+index d239cf8..845c489 100644
+--- a/apps/ios/Captae/App/RootTabs.swift
++++ b/apps/ios/Captae/App/RootTabs.swift
+@@ -43,7 +43,7 @@ struct RootTabs: View {
+       shareDemo(state)
+     }
+     .sheet(item: $model.composer) { session in
+-      ComposerSheet(session: session, fallback: model.computer?.online == true ? .computer : .phone)
++      ComposerSheet(session: session)
+     }
+     .sheet(isPresented: $model.manageComputers) {
+       ManageComputersSheet()
+diff --git a/apps/ios/Captae/Downloads/Composer.swift b/apps/ios/Captae/Downloads/Composer.swift
+index 1b2027c..9586ceb 100644
+--- a/apps/ios/Captae/Downloads/Composer.swift
++++ b/apps/ios/Captae/Downloads/Composer.swift
+@@ -2,7 +2,6 @@
+ // 第二行左边「粘贴」，中间两个胶囊菜单（去向、格式），右边圆形发送（近黑，没输入时灰）。
+ // 两种放法：从下载条点开的 sheet（系统玻璃 sheet，卡本身不加背景）；下载页空状态里内嵌（白卡）。
+ // 不再有自己加的玻璃：第一版的 `.glassEffect` 输入框去掉了。
+-// 上架版：认出 YouTube 这类网站、去向又是这台 iPhone 时，去向自动改到电脑，下面一行橙色小字说明。
+ import CaptaeKit
+ import SwiftUI
+ 
+@@ -42,8 +41,6 @@ struct ComposerCard: View {
+   var onSend: () -> Void
+ 
+   @Environment(AppModel.self) private var model
+-  /// 上架版自动把去向改到了电脑（下面一行橙色小字）
+-  @State private var redirectedSite: String?
+ 
+   private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+   private var siteIcon: String? { canSend ? Site.iconAsset(plat: nil, url: text) : nil }
+@@ -71,18 +68,6 @@ struct ComposerCard: View {
+       .padding(.top, 2)
+ 
+       toolRow
+-
+-      if let site = redirectedSite {
+-        Label {
+-          Text(verbatim: cjk("", site, String(localized: "的视频在电脑上下")))
+-        } icon: {
+-          Image(systemName: "laptopcomputer")
+-        }
+-        .font(.cpSmall)
+-        .foregroundStyle(Palette.warn)
+-        .padding(.leading, 4)
+-        .accessibilityLabel(model.computer == nil ? Text("\(site) 的视频在电脑上下") : Text("\(site) 的视频在电脑上下，已经改成发到电脑"))
+-      }
+     }
+     .padding(.horizontal, style == .embedded ? 12 : 0)
+     .padding(.top, style == .embedded ? 12 : 0)
+@@ -98,7 +83,6 @@ struct ComposerCard: View {
+           }
+       }
+     }
+-    .onChange(of: text, initial: true) { _, _ in redirectIfNeeded() }
+   }
+ 
+   /// 第二行：粘贴、去向、格式、发送
+@@ -122,22 +106,6 @@ struct ComposerCard: View {
+     }
+   }
+ 
+-  /// 上架版：只能在电脑上下的网站、去向又是手机 → 改到电脑，下面一行橙色小字。
+-  /// 没配对电脑时只出这行字（发送以后存进待发列表，配对了电脑再发过去）。准不准以核心为准：发送时核心说 unsupported_here 也照这样处理
+-  private func redirectIfNeeded() {
+-    guard model.appStoreBuild, canSend else {
+-      redirectedSite = nil
+-      return
+-    }
+-    let site = Site.label(plat: nil, url: text)
+-    guard Site.computerOnly(site) else {
+-      redirectedSite = nil
+-      return
+-    }
+-    if target == .phone && model.computer != nil { target = .computer }
+-    redirectedSite = site
+-  }
+-
+   /// 去向：「发到 Sol 的 MacBook Pro」/「在这台 iPhone 上下」
+   private var targetMenu: some View {
+     Menu {
+@@ -146,12 +114,11 @@ struct ComposerCard: View {
+           target = .computer
+         } label: {
+           Label(cjk("发到", computer.name), systemImage: target == .computer ? "checkmark" : "laptopcomputer")
+-          if !computer.online { Text("现在连不上，回到同一个 Wi-Fi 后自动发过去") }
++          if !computer.online { Text("连接到电脑后自动发送") }
+         }
+       }
+       Button {
+         target = .phone
+-        redirectedSite = nil
+       } label: {
+         Label(cjk("在", model.phoneLabel, "上下"), systemImage: target == .phone ? "checkmark" : "iphone")
+       }
+@@ -265,7 +232,7 @@ private enum ComposerPhase: Equatable {
+ }
+ 
+ /// 贴着键盘的小 sheet（系统玻璃）。点了发送以后进入读取中：输入卡后面一层很淡的流光（BRIEF 2.6），右边停止按钮取消这次读取。
+-/// 读到了就交给核心开始下，sheet 收起；上架版遇到 YouTube 这类网站存进待发列表（下载页那一行写「在电脑上下」）。
++/// 直链与静态页面优先走本机下载。需要交互时，在当前输入卡中打开网页。
+ struct ComposerSheet: View {
+   var session: ComposerSession
+ 
+@@ -276,6 +243,10 @@ struct ComposerSheet: View {
+   @State private var format: FormatChoice
+   @State private var phase: ComposerPhase = .editing
+   @State private var token: CancelToken?
++  @State private var submission: Task<Void, Never>?
++  @State private var browser: BrowserSource?
++  @State private var started = false
++  @State private var completed = false
+   /// 读到封面以后流光换成封面的颜色
+   @State private var cover: Color?
+   @State private var height: CGFloat = 140
+@@ -283,11 +254,10 @@ struct ComposerSheet: View {
+   @State private var editHeight: CGFloat = 0
+   @FocusState private var focused: Bool
+ 
+-  /// `fallback`：没指定去向时的默认（计划 3.2：配对过且在线 → 电脑；没配对 → 手机）
+-  init(session: ComposerSession, fallback: Placement) {
++  init(session: ComposerSession) {
+     self.session = session
+     _text = State(initialValue: session.text)
+-    _target = State(initialValue: session.target ?? fallback)
++    _target = State(initialValue: session.target ?? .phone)
+     _format = State(initialValue: session.format)
+   }
+ 
+@@ -304,6 +274,20 @@ struct ComposerSheet: View {
+       }
+       .id(phase == .reading)
+       .transition(.statusSwap(reduce: reduce))
++      if target == .phone && phase != .reading, let page = SourceLink.first(in: text) {
++        HStack {
++          Button("打开网页", systemImage: "safari") { showBrowser(page) }
++          Spacer()
++          if case .failed = phase, model.computer != nil {
++            Button("发给电脑", systemImage: "laptopcomputer") {
++              target = .computer
++              send()
++            }
++          }
++        }
++        .font(.subheadline)
++        .padding(.horizontal, 8)
++      }
+       if case let .failed(f) = phase {
+         StatusRow(tone: .err, icon: "exclamationmark.circle.fill", title: f.message, hint: nil) {
+           Button("重试", action: send)
+@@ -324,8 +308,29 @@ struct ComposerSheet: View {
+     .scrollEdgeEffectStyle(.soft, for: .all)
+     .presentationDetents([.height(height)])
+     .presentationDragIndicator(.visible)
++    .fullScreenCover(item: $browser, onDismiss: {
++      if completed { finish() }
++    }) { page in
++      MediaBrowser(
++        source: page.url,
++        onDownload: { media, source, title, kind, userAgent in
++          try model.downloadFromPage(media, page: source, title: title, kind: kind, userAgent: userAgent)
++        },
++        onComputer: {
++          try await model.submit(url: page.url.absoluteString, target: .computer, format: format, token: CancelToken()) { _ in }
++          target = .computer
++        },
++        onComplete: {
++          completed = true
++          browser = nil
++        })
++    }
+     .onAppear {
+-      if session.reading {
++      guard !started else { return }
++      started = true
++      if session.openBrowser, let page = SourceLink.first(in: text) {
++        showBrowser(page)
++      } else if session.reading {
+         // 下载页空状态里点的发送：sheet 一出来就在读取
+         if model.isDemo { phase = .reading } else { send() }
+       } else if !model.demo || model.demoFocusComposer {
+@@ -333,20 +338,39 @@ struct ComposerSheet: View {
+       }
+     }
+     // 往下拖掉 sheet：正在读的一起停
+-    .onDisappear { token?.cancel() }
++    .onDisappear {
++      if browser == nil && !completed { stop() }
++    }
++  }
++
++  private func showBrowser(_ page: URL) {
++    focused = false
++    phase = .editing
++    browser = BrowserSource(url: page)
++  }
++
++  private func finish() {
++    if SourceLink.first(in: session.text) == SourceLink.first(in: text) {
++      model.finishPending(session.pendingID)
++    }
++    if target == .phone && model.scope == .computer { model.scope = .all }
++    if target == .computer && model.scope == .phone { model.scope = .all }
++    if model.composer?.id == session.id { model.composer = nil }
+   }
+ 
+   private func send() {
+-    let url = text.trimmingCharacters(in: .whitespacesAndNewlines)
++    guard phase != .reading else { return }
++    let page = SourceLink.first(in: text)
++    let url = page?.absoluteString ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
+     guard !url.isEmpty else { return }
+     focused = false
+     cover = nil
+     let token = CancelToken()
+     self.token = token
+     phase = .reading
+-    Task {
++    submission = Task {
+       do {
+-        _ = try await model.submit(url: url, target: target, format: format, token: token) { probe in
++        try await model.submit(url: url, target: target, format: format, token: token) { probe in
+           guard let thumb = probe.thumbnail else { return }
+           Task {
+             if let c = await ImageStore.shared.averageColor(thumb) {
+@@ -355,21 +379,29 @@ struct ComposerSheet: View {
+             }
+           }
+         }
+-        model.composer = nil
+-      } catch MobileError.Failed(let f) where f.code == "cancelled" {
+-        // 停止：回到能改链接的输入卡
+-        phase = .editing
+-        focused = true
++        completed = true
++        finish()
+       } catch MobileError.Failed(let f) {
+-        phase = .failed(Failure(f))
++        guard !Task.isCancelled else { return }
++        if f.code == "cancelled" {
++          phase = .editing
++        } else if target == .phone, let page,
++                  ["unsupported_here", "probe_first", "unsupported", "no_media", "tool", "need_login", "need_verify"].contains(f.code) {
++          showBrowser(page)
++        } else {
++          phase = .failed(Failure(f))
++        }
+       } catch {
++        guard !Task.isCancelled else { return }
+         phase = .failed(Failure(code: .unknown, message: error.localizedDescription))
+       }
+     }
+   }
+ 
+   private func stop() {
++    submission?.cancel()
+     token?.cancel()
++    phase = .editing
+   }
+ }
+ 
+diff --git a/apps/ios/Captae/Downloads/DownloadsView.swift b/apps/ios/Captae/Downloads/DownloadsView.swift
+index 4356a14..eaa4bdc 100644
+--- a/apps/ios/Captae/Downloads/DownloadsView.swift
++++ b/apps/ios/Captae/Downloads/DownloadsView.swift
+@@ -108,6 +108,9 @@ private struct JobMenuItems: View, Equatable {
+         Button("暂停", systemImage: "pause.fill") { act(.toggle) }
+       }
+     }
++    if item.placement == .phone && j.state == .failed && item.hold == nil {
++      Button("在网页中打开", systemImage: "safari") { act(.moveToPhone) }
++    }
+     // 换设备：配对过电脑才有（远程控制接上以后才会有配对的电脑，Engine/RemoteLink.swift；现在只在演示数据里出现）
+     // 换设备：等电脑上线的可以改成在手机上下；手机上还没下完的可以交给电脑。电脑上已经在跑的不换
+     if computer != nil {
+@@ -203,9 +206,6 @@ private struct EmptyDownloads: View {
+     // 滚动边缘：柔和的渐隐模糊，不要硬分界线（BRIEF 2.7）
+     .scrollEdgeEffectStyle(.soft, for: .all)
+     .scrollBounceBehavior(.basedOnSize)
+-    .onAppear {
+-      target = model.computer != nil ? .computer : .phone
+-    }
+   }
+ }
+ 
+diff --git a/apps/ios/Captae/Downloads/JobPresentation.swift b/apps/ios/Captae/Downloads/JobPresentation.swift
+index 20d0213..3660ec4 100644
+--- a/apps/ios/Captae/Downloads/JobPresentation.swift
++++ b/apps/ios/Captae/Downloads/JobPresentation.swift
+@@ -30,7 +30,7 @@ enum JobView: Hashable {
+ extension DownloadItem {
+   var view: JobView {
+     if let hold {
+-      return hold == .computerOnly ? .computerOnly : .waiting
++      return hold == .waitingComputer ? .waiting : .computerOnly
+     }
+     switch job.state {
+     case .done: return .done
+@@ -72,12 +72,17 @@ enum JobText {
+     let j = item.job
+     switch item.view {
+     case .computerOnly:
++      if item.hold == .browser {
++        return NoteInfo(
++          tone: .info, icon: "safari", title: String(localized: "在这台 iPhone 上继续"),
++          hint: String(localized: "打开网页，选择要下载的视频或图片"), label: String(localized: "打开网页"))
++      }
+       return NoteInfo(
+-        tone: .info, icon: "laptopcomputer", title: cjk("", j.siteName, String(localized: "的视频在电脑上下")),
++        tone: .info, icon: "laptopcomputer", title: String(localized: "已存到电脑待发列表"),
+         hint: computer == nil ? String(localized: "先在「管理电脑」里配对一台电脑") : nil,
+         label: computer.map { cjk(String(localized: "发到"), $0) } ?? String(localized: "去配对"))
+     case .waiting:
+-      return NoteInfo(tone: .plain, icon: "clock", title: String(localized: "等电脑上线"), hint: String(localized: "回到同一个 Wi-Fi 后自动发过去"), label: nil)
++      return NoteInfo(tone: .plain, icon: "clock", title: String(localized: "等电脑上线"), hint: String(localized: "连接到电脑后自动发送"), label: nil)
+     case .login, .verify, .fail:
+       return failNote(j, computer: computer)
+     default:
+diff --git a/apps/ios/Captae/Downloads/MediaBrowser.swift b/apps/ios/Captae/Downloads/MediaBrowser.swift
+new file mode 100644
+index 0000000..f562400
+--- /dev/null
++++ b/apps/ios/Captae/Downloads/MediaBrowser.swift
+@@ -0,0 +1,436 @@
++import Combine
++import SwiftUI
++import WebKit
++
++/// 网页预览与下载之间只传媒体地址和页面信息。下载目标由用户明确选择。
++struct MediaBrowser: View {
++  let source: URL
++  let onDownload: @MainActor (URL, URL, String, String, String) throws -> Void
++  let onComputer: @MainActor () async throws -> Void
++  let onComplete: @MainActor () -> Void
++
++  @Environment(\.dismiss) private var dismiss
++  @Environment(AppModel.self) private var model
++  @Environment(\.scenePhase) private var scenePhase
++  @StateObject private var page = MediaPage()
++  @State private var expanded = false
++  @State private var selection: Set<URL> = []
++  @State private var sending = false
++  @State private var failure: String?
++
++  var body: some View {
++    NavigationStack {
++      VStack(spacing: 0) {
++        MediaWebView(view: page.webView)
++        Divider()
++        controls
++          .padding(.horizontal, 16)
++          .padding(.vertical, 10)
++          .background(.bar)
++      }
++      .navigationTitle(page.address?.host ?? source.host ?? "网页")
++      .navigationBarTitleDisplayMode(.inline)
++      .toolbar {
++        ToolbarItem(placement: .cancellationAction) {
++          Button(role: .close) { dismiss() }
++            .disabled(sending)
++        }
++        ToolbarItemGroup(placement: .topBarTrailing) {
++          Button("重新载入", systemImage: "arrow.clockwise") {
++            page.load(page.address ?? source)
++          }
++          Menu("更多", systemImage: "ellipsis") {
++            Button("返回上一页", systemImage: "chevron.backward") { page.webView.goBack() }
++              .disabled(!page.webView.canGoBack)
++            Button(model.computer == nil ? "存到待发列表，配对后发送" : "把原链接发到电脑",
++                   systemImage: "laptopcomputer") {
++              sendToComputer()
++            }
++          }
++          .disabled(sending)
++        }
++      }
++      .task {
++        page.load(source)
++        while !Task.isCancelled {
++          do { try await Task.sleep(for: .seconds(2)) } catch { return }
++          if scenePhase == .active && !expanded && !sending { page.scan() }
++        }
++      }
++      .onChange(of: page.navigationID) { _, _ in
++        expanded = false
++        selection.removeAll()
++      }
++      .onChange(of: page.items.map(\.url)) { _, urls in
++        selection.formIntersection(urls)
++      }
++      .alert("没能添加下载", isPresented: Binding(
++        get: { failure != nil }, set: { if !$0 { failure = nil } }
++      )) {
++        Button("好", role: .cancel) { failure = nil }
++      } message: {
++        Text(verbatim: failure ?? "")
++      }
++    }
++  }
++
++  @ViewBuilder
++  private var controls: some View {
++    VStack(alignment: .leading, spacing: 10) {
++      HStack(spacing: 10) {
++        if page.loading || sending {
++          ProgressView().controlSize(.small)
++        }
++        if page.items.isEmpty {
++          Text(page.message ?? (page.loading ? "正在打开网页…" : "播放视频或滑动图集，再点「重新查找」"))
++            .font(.subheadline)
++            .foregroundStyle(.secondary)
++            .frame(maxWidth: .infinity, alignment: .leading)
++        } else {
++          Button {
++            expanded.toggle()
++          } label: {
++            HStack(spacing: 6) {
++              Text("发现 \(page.items.count) 项媒体")
++              Image(systemName: expanded ? "chevron.down" : "chevron.up")
++            }
++          }
++          .font(.subheadline.weight(.medium))
++          Spacer()
++        }
++        Button("重新查找", systemImage: "viewfinder") { page.scan(manual: true) }
++          .font(.subheadline)
++          .fixedSize()
++          .disabled(page.scanning || sending)
++      }
++      if expanded && !page.items.isEmpty {
++        ScrollView {
++          LazyVStack(spacing: 0) {
++            ForEach(page.items) { item in
++              Button {
++                if !selection.insert(item.url).inserted { selection.remove(item.url) }
++              } label: {
++                mediaRow(item)
++              }
++              .buttonStyle(.plain)
++            }
++          }
++        }
++        .frame(maxHeight: 220)
++        .disabled(sending)
++      }
++      if let first = page.items.first {
++        Button {
++          download()
++        } label: {
++          Label {
++            if expanded || !selection.isEmpty {
++              Text(selection.isEmpty ? "请选择要下载的媒体" : "下载所选 \(selection.count) 项到 iPhone")
++            } else {
++              Text("下载\(first.label)到 iPhone")
++            }
++          } icon: {
++            Image(systemName: "arrow.down.circle")
++          }
++          .frame(maxWidth: .infinity)
++        }
++        .buttonStyle(.borderedProminent)
++        .controlSize(.large)
++        .disabled(sending || (expanded && selection.isEmpty))
++      }
++    }
++  }
++
++  private func mediaRow(_ item: WebMedia) -> some View {
++    HStack(spacing: 12) {
++      Group {
++        if item.kind == "image" {
++          AsyncImage(url: item.url) { phase in
++            if let image = phase.image {
++              image.resizable().scaledToFill()
++            } else {
++              Image(systemName: "photo")
++            }
++          }
++        } else {
++          Image(systemName: item.kind == "audio" ? "waveform" : "film")
++        }
++      }
++      .frame(width: 48, height: 42)
++      .background(.quaternary, in: .rect(cornerRadius: 8))
++      .clipShape(.rect(cornerRadius: 8))
++      VStack(alignment: .leading, spacing: 2) {
++        Text(verbatim: item.label).font(.subheadline.weight(.medium))
++        Text(verbatim: item.detail).font(.caption).foregroundStyle(.secondary)
++          .lineLimit(1).truncationMode(.middle)
++      }
++      Spacer()
++      Image(systemName: selection.contains(item.url) ? "checkmark.circle.fill" : "circle")
++        .foregroundStyle(selection.contains(item.url) ? Color.accentColor : Color.secondary)
++    }
++    .padding(.vertical, 6)
++    .contentShape(.rect)
++  }
++
++  private func download() {
++    guard let address = page.address else { return }
++    let items = selection.isEmpty ? Array(page.items.prefix(1)) : page.items.filter { selection.contains($0.url) }
++    guard !items.isEmpty else { return }
++    var added = 0
++    do {
++      for item in items {
++        let name = items.count == 1 ? page.title : "\(page.title) - \(added + 1)"
++        try onDownload(item.url, address, name, item.kind, page.userAgent)
++        selection.remove(item.url)
++        added += 1
++      }
++      onComplete()
++    } catch {
++      failure = (added > 0 ? "已添加 \(added) 项。剩余项目可重新尝试。\n" : "") + error.localizedDescription
++    }
++  }
++
++  private func sendToComputer() {
++    sending = true
++    Task { @MainActor in
++      defer { sending = false }
++      do {
++        try await onComputer()
++        onComplete()
++      } catch { failure = error.localizedDescription }
++    }
++  }
++}
++
++private struct MediaWebView: UIViewRepresentable {
++  let view: WKWebView
++  func makeUIView(context: Context) -> WKWebView { view }
++  func updateUIView(_ uiView: WKWebView, context: Context) {}
++}
++
++private struct WebMedia: Identifiable {
++  let url: URL
++  let kind: String
++  let label: String
++  let detail: String
++  var id: URL { url }
++}
++
++@MainActor
++private final class MediaPage: NSObject, ObservableObject, WKNavigationDelegate {
++  let webView: WKWebView
++  @Published private(set) var items: [WebMedia] = []
++  @Published private(set) var address: URL?
++  @Published private(set) var loading = false
++  @Published private(set) var scanning = false
++  @Published private(set) var message: String?
++  @Published private(set) var navigationID = 0
++  private(set) var title = ""
++  private(set) var userAgent = ""
++
++  override init() {
++    let config = WKWebViewConfiguration()
++    config.allowsInlineMediaPlayback = true
++    config.websiteDataStore = .nonPersistent()
++    webView = WKWebView(frame: .zero, configuration: config)
++    super.init()
++    webView.navigationDelegate = self
++    webView.allowsBackForwardNavigationGestures = true
++  }
++
++  func load(_ url: URL) {
++    webView.load(URLRequest(url: url))
++  }
++
++  func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
++    // 留在网页内，防止分享页自动唤起其他 App。
++    if action.targetFrame?.isMainFrame == false { return .allow }
++    guard let url = action.request.url, Self.isWebURL(url) else { return .cancel }
++    if action.targetFrame == nil {
++      if action.navigationType == .linkActivated { webView.load(action.request) }
++      return .cancel
++    }
++    return .allow
++  }
++
++  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
++    navigationID += 1
++    loading = true
++    scanning = false
++    message = nil
++    items = []
++    address = nil
++  }
++
++  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
++    loading = false
++    address = webView.url
++    scan()
++  }
++
++  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
++    report(error)
++  }
++
++  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
++    report(error)
++  }
++
++  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
++    navigationID += 1
++    loading = false
++    scanning = false
++    items = []
++    message = "网页已停止运行，请重新载入。"
++  }
++
++  private func report(_ error: Error) {
++    guard (error as NSError).code != NSURLErrorCancelled else { return }
++    loading = false
++    message = "网页加载失败。\(error.localizedDescription)"
++  }
++
++  private static func isWebURL(_ url: URL) -> Bool {
++    guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
++    return url.host != nil && url.user == nil && url.password == nil
++  }
++
++  func scan(manual: Bool = false) {
++    guard !scanning, let current = webView.url, Self.isWebURL(current) else { return }
++    scanning = true
++    let revision = navigationID
++    webView.evaluateJavaScript(Self.scanScript, in: nil, in: .defaultClient) { [weak self] result in
++      guard let self, revision == self.navigationID else { return }
++      self.scanning = false
++      guard self.webView.url == current else { return }
++      guard case let .success(value) = result, let data = value as? [String: Any],
++            let candidates = data["items"] as? [[String: Any]] else {
++        self.message = "暂时无法读取网页，请重新载入后再试。"
++        return
++      }
++      self.address = current
++      self.title = (data["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? current.host ?? "网页媒体"
++      self.userAgent = data["ua"] as? String ?? ""
++      self.items = candidates.compactMap { candidate in
++        guard let text = candidate["url"] as? String, let url = URL(string: text), Self.isWebURL(url),
++              let kind = candidate["kind"] as? String, let label = candidate["label"] as? String else { return nil }
++        let size = candidate["size"] as? String ?? ""
++        let detail = [size, url.host ?? "", url.lastPathComponent].filter { !$0.isEmpty }.joined(separator: " · ")
++        return WebMedia(url: url, kind: kind, label: label, detail: detail)
++      }
++      if self.items.isEmpty && (manual || self.message == nil && !self.loading) {
++        self.message = "暂未找到可下载的媒体。请播放视频或滑动图集，再重新查找。"
++      } else if !self.items.isEmpty {
++        self.message = nil
++      }
++    }
++  }
++
++  // 在 WebKit 隔离环境中读取当前页面已提供的媒体，不改写网页请求。
++  private static let scanScript = #"""
++  (() => {
++    const found = new Map();
++    const names = {video: '视频', audio: '音频', image: '图片', hls: 'HLS 视频'};
++    const visible = element => {
++      const r = element.getBoundingClientRect();
++      return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 &&
++        r.top < innerHeight && r.left < innerWidth;
++    };
++    function add(raw, kind, score, width = 0, height = 0, playing = false) {
++      if (typeof raw !== 'string' || !raw.trim() || raw.length > 16384) return;
++      let url;
++      try { url = new URL(raw, document.baseURI); } catch { return; }
++      if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
++      if (/\.(m4s|ts|vtt|srt|svg|ico)$/i.test(url.pathname)) return;
++      if (/\.m3u8(?:$|[?#])/i.test(url.href)) kind = 'hls';
++      const key = url.href;
++      if (found.has(key) && found.get(key).score >= score) return;
++      const label = (playing ? '正在播放的' : '') + names[kind];
++      const size = width && height ? width + ' × ' + height : '';
++      found.set(key, {url: key, kind, score, label, size});
++    }
++    const players = [...document.querySelectorAll('video,audio')];
++    const protectedContent = players.some(p => p.mediaKeys || p.webkitKeys);
++    for (const p of players) {
++      if (p.mediaKeys || p.webkitKeys) continue;
++      const playing = !p.paused && !p.ended;
++      const kind = p.localName;
++      const score = (playing ? 140 : 85) + (visible(p) ? 20 : 0) + (kind === 'video' ? 5 : 0);
++      add(p.currentSrc || p.src, kind, score, p.videoWidth, p.videoHeight, playing);
++      for (const s of p.querySelectorAll('source[src]')) {
++        add(s.src, /mpegurl/i.test(s.type) ? 'hls' : kind, score - 25);
++      }
++    }
++    for (const m of document.querySelectorAll('meta[property],meta[name]')) {
++      const field = (m.getAttribute('property') || m.name).toLowerCase();
++      if (/^(og:image(:url|:secure_url)?|twitter:image(:src)?)$/.test(field)) add(m.content, 'image', 43);
++      if (protectedContent) continue;
++      if (/^og:(video|audio)(:url|:secure_url)?$/.test(field) || field === 'twitter:player:stream') {
++        add(m.content, field.includes('audio') ? 'audio' : 'video', 75);
++      }
++    }
++    if (!protectedContent) {
++      // 只解析当前分享页内联的公开 JSON，不执行页面脚本，也不拼接媒体地址。
++      const state = key => {
++        for (const script of document.querySelectorAll('script:not([src])')) {
++          const text = script.textContent;
++          const at = text.indexOf(key);
++          if (at < 0 || text.length > 6000000) continue;
++          const body = text.slice(at + key.length).trimStart();
++          if (!body.startsWith('=')) continue;
++          const json = body.slice(1).trim().replace(/;+\s*$/, '');
++          try { return JSON.parse(json); } catch {
++            try { return JSON.parse(json.replace(/:\s*undefined(?=\s*[,}])/g, ':null')); } catch {}
++          }
++        }
++        return {};
++      };
++      const domain = location.hostname;
++      if (/(^|\.)douyin\.com$/.test(domain) || /(^|\.)iesdouyin\.com$/.test(domain)) {
++        const loader = state('_ROUTER_DATA')?.loaderData ?? {};
++        for (const route of Object.values(loader)) {
++          const post = route?.videoInfoRes?.item_list?.[0] ?? route?.noteInfoRes?.item_list?.[0];
++          if (!post) continue;
++          const video = post.video;
++          const play = video?.play_addr?.url_list?.[0];
++          if (typeof play === 'string') add(play, 'video', 99, video.width, video.height);
++          if (Array.isArray(post.images)) {
++            for (const photo of post.images) add(photo?.url_list?.[0], 'image', 60, photo?.width, photo?.height);
++          }
++        }
++      }
++      if (/(^|\.)xiaohongshu\.com$/.test(domain)) {
++        const notes = state('__INITIAL_STATE__')?.note?.noteDetailMap ?? {};
++        const key = location.pathname.split('/').filter(Boolean).pop();
++        const note = notes[key]?.note ?? Object.values(notes)[0]?.note;
++        const stream = note?.video?.media?.stream ?? {};
++        for (const format of [stream.h264, stream.h265, stream.av1]) {
++          if (!Array.isArray(format)) continue;
++          for (const v of format) add(v?.masterUrl, 'video', 99, v?.width, v?.height);
++        }
++        if (Array.isArray(note?.imageList)) {
++          for (const photo of note.imageList) {
++            add(photo?.urlDefault || photo?.url || photo?.urlPre, 'image', 60, photo?.width, photo?.height);
++          }
++        }
++      }
++      // 有些播放器的 currentSrc 是 blob，仅列出页面已加载过的完整媒体或清单。
++      for (const entry of performance.getEntriesByType('resource').slice(-250).reverse()) {
++        const path = entry.name.split(/[?#]/)[0];
++        if (/\.(m3u8|mp4|m4v|mov|webm|mp3|m4a|aac|ogg|wav)$/i.test(path)) {
++          add(entry.name, /\.(mp3|m4a|aac|ogg|wav)$/i.test(path) ? 'audio' : 'video', 65);
++        }
++      }
++    }
++    for (const img of [...document.images].slice(0, 500)) {
++      const width = img.naturalWidth || img.width, height = img.naturalHeight || img.height;
++      if (Math.max(width, height) < 360 || Math.min(width, height) < 140) continue;
++      const src = img.getAttribute('data-original') || img.getAttribute('data-src') ||
++        img.getAttribute('data-lazy-src') || img.currentSrc || img.src;
++      add(src, 'image', visible(img) ? 57 : 40, width, height);
++    }
++    const items = [...found.values()].sort((a, b) => b.score - a.score).slice(0, 80);
++    return {items, title: document.title.trim().slice(0, 140), ua: navigator.userAgent};
++  })()
++  """#
++}
+diff --git a/apps/ios/Captae/Downloads/SourceLink.swift b/apps/ios/Captae/Downloads/SourceLink.swift
+new file mode 100644
+index 0000000..a466478
+--- /dev/null
++++ b/apps/ios/Captae/Downloads/SourceLink.swift
+@@ -0,0 +1,43 @@
++import Foundation
++
++enum LocalSubmissionError: LocalizedError {
++  case unavailable
++  case invalidLink
++
++  nonisolated var errorDescription: String? {
++    switch self {
++    case .unavailable: String(localized: "手机上的下载服务还没有准备好，请重新打开 Captae")
++    case .invalidLink: String(localized: "没有找到完整的网页链接")
++    }
++  }
++}
++
++enum SourceLink {
++  static func isWeb(_ url: URL) -> Bool {
++    guard let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
++          let host = url.host, !host.isEmpty else { return false }
++    return url.user == nil && url.password == nil
++  }
++
++  /// 分享文案可能在链接前后带有标题、口令、作者名或日期。
++  static func first(in input: String) -> URL? {
++    let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
++    let absolute = #"(?i)https?://[^\s<>“”「」【】。，！？、；：]+"#
++    let bare = #"(?i)(?<![a-z0-9@./_-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/[^\s<>“”「」【】。，！？、；：]*"#
++    guard let range = text.range(of: absolute, options: .regularExpression)
++            ?? text.range(of: bare, options: .regularExpression) else { return nil }
++    var link = String(text[range])
++    while let last = link.last, ".,;!\"'）".contains(last) { link.removeLast() }
++    while link.hasSuffix(")") && link.filter({ $0 == "(" }).count < link.filter({ $0 == ")" }).count {
++      link.removeLast()
++    }
++    if !link.contains("://") { link = "https://" + link }
++    guard let url = URL(string: link), isWeb(url) else { return nil }
++    return url
++  }
++}
++
++struct BrowserSource: Identifiable {
++  let id = UUID()
++  let url: URL
++}
+diff --git a/apps/ios/Captae/Engine/CoreMapping.swift b/apps/ios/Captae/Engine/CoreMapping.swift
+index 0a7167e..24e9621 100644
+--- a/apps/ios/Captae/Engine/CoreMapping.swift
++++ b/apps/ios/Captae/Engine/CoreMapping.swift
+@@ -22,6 +22,7 @@ extension Job {
+       vars: m.variants.map { Variant(r: $0.resolution, p: $0.label, b: $0.mbps, mb: mb($0.bytes)) }, vIdx: Int(m.variantIndex),
+       pickUntil: m.pickUntil, merge: m.mergePercent, retryAt: m.retryAt, assetId: m.assetId, doneAt: m.doneAt,
+       segs: m.segments.map { SegState(rawValue: Int($0)) ?? .wait }, live: m.live)
++    sourcePage = m.pageUrl
+     untitledFlag = m.untitled
+     probeAt = m.probeAt
+     choose = m.choose
+diff --git a/apps/ios/Captae/Model/Computer.swift b/apps/ios/Captae/Model/Computer.swift
+index c477ada..038d169 100644
+--- a/apps/ios/Captae/Model/Computer.swift
++++ b/apps/ios/Captae/Model/Computer.swift
+@@ -28,6 +28,8 @@ extension NearbyComputer: @retroactive Identifiable {
+ 
+ /// 手机这边对一行任务的额外说明（不是 Rust 核心的失败，是手机端自己的规矩）
+ enum Hold: Hashable, Sendable {
++  /// 分享的网页仍需用户在本机选择媒体。
++  case browser
+   /// 上架版遇到只能在电脑上下的网站（计划 2：「这个网站在电脑上下」）
+   case computerOnly
+   /// 选了电脑、电脑不在线：存在手机上，回到同一个 Wi-Fi 后自动发过去（计划 3.2）
+diff --git a/apps/ios/Captae/Model/Job.swift b/apps/ios/Captae/Model/Job.swift
+index 753f066..0bf6657 100644
+--- a/apps/ios/Captae/Model/Job.swift
++++ b/apps/ios/Captae/Model/Job.swift
+@@ -113,6 +113,8 @@ struct Job: Identifiable, Codable, Hashable, Sendable {
+   // ---- 下面几项来自 Rust 核心的 MobileJob，不参与编解码 ----
+   /// 后端说标题还是占位（I18N 2.4：不拿文字判断）；演示数据里为空，按老办法认
+   var untitledFlag: Bool?
++  /// 转给电脑时使用原始网页，避免把临时媒体地址当作分享链接。
++  var sourcePage: String?
+   /// 这一次读取信息从什么时候开始（毫秒时间戳）：读取中那行的「6.3s」
+   var probeAt: Int64?
+   /// 播放列表：等用户选条目
+diff --git a/apps/ios/Captae/Share/ShareCard.swift b/apps/ios/Captae/Share/ShareCard.swift
+index 3b4592a..9745039 100644
+--- a/apps/ios/Captae/Share/ShareCard.swift
++++ b/apps/ios/Captae/Share/ShareCard.swift
+@@ -2,8 +2,9 @@
+ // 同一个视图两处用：分享扩展（CaptaeShare/ShareRoot.swift，真数据）和 App 里的演示截图（DemoRoute 08-*）。
+ // 不依赖 AppModel（扩展里没有），要的东西都从参数进来。
+ // 读取中：标题位置是扫光文字；读到了：标题、封面小图、网站，「电脑 / 手机」（系统分段控件）、清晰度、「下载」主按钮；
+-// 电脑不在线：先存着，回到同一个 Wi-Fi 后自动发过去。上架版遇到 YouTube 这类网站：只能交给电脑，说清楚。
++// 网站需要手动选取媒体时，先保存原链接，用户打开 Captae 后继续。
+ import SwiftUI
++import UIKit
+ 
+ /// 卡片上显示的那条链接
+ struct ShareCardContent: Equatable {
+@@ -15,9 +16,8 @@ struct ShareCardContent: Equatable {
+   var dur: String = ""
+   /// 正在读取视频信息
+   var reading = true
+-  /// 上架版：这个网站要在电脑上下（YouTube 这类），网站名
+-  var computerOnlySite: String?
+-  /// 读取失败的说法（和桌面端同一套）
++  var needsBrowser = false
++  /// 无链接或共享队列不可用
+   var failure: String?
+ }
+ 
+@@ -39,7 +39,7 @@ struct ShareCard: View {
+   var onCancel: () -> Void
+   var onConfirm: (ShareChoice) -> Void
+ 
+-  @State private var target: ShareChoice.Target = .computer
++  @State private var target: ShareChoice.Target = .phone
+   @State private var quality = Quality.best
+   /// 卡片内容的高度：sheet 正好包住它（分享卡片是小卡，不留大片空白）
+   @State private var height: CGFloat = 360
+@@ -54,10 +54,14 @@ struct ShareCard: View {
+   }
+ 
+   private var reading: Bool { content.reading }
+-  /// 这条最后去哪：只能在电脑上下的网站一律电脑；没配对电脑时只有手机
+   private var effectiveTarget: ShareChoice.Target {
+-    if content.computerOnlySite != nil { return .computer }
+-    return computerName == nil ? .phone : target
++    computerName == nil ? .phone : target
++  }
++  private var continueInApp: Bool { effectiveTarget == .phone && content.needsBrowser }
++  private var buttonTitle: LocalizedStringKey {
++    if content.failure != nil { return content.url.isEmpty ? "关闭" : "复制链接" }
++    if continueInApp { return "存下链接" }
++    return holding ? "先存着" : "下载"
+   }
+   /// 现在发不过去，先存着（电脑不在线、没配对、还没接远程控制）
+   private var holding: Bool { effectiveTarget == .computer && !computerOnline }
+@@ -66,16 +70,10 @@ struct ShareCard: View {
+     NavigationStack {
+       VStack(alignment: .leading, spacing: 16) {
+         header
+-        if let site = content.computerOnlySite {
+-          StatusRow(
+-            tone: .info, icon: "laptopcomputer", title: cjk("", site, String(localized: "的视频在电脑上下")),
+-            hint: computerName == nil
+-              ? String(localized: "先存着。在 Captae 的「管理电脑」里配对一台电脑以后发过去")
+-              : holdNote ?? String(localized: "先存着，回到同一个 Wi-Fi 后自动发过去")) {}
+-        } else if let computer = computerName {
++        if let computer = computerName, content.failure == nil {
+           Picker("下载到哪里", selection: $target) {
+-            Text("电脑").tag(ShareChoice.Target.computer)
+             Text("手机").tag(ShareChoice.Target.phone)
++            Text("电脑").tag(ShareChoice.Target.computer)
+           }
+           .pickerStyle(.segmented)
+           .disabled(reading)
+@@ -92,18 +90,27 @@ struct ShareCard: View {
+         }
+         if let failure = content.failure {
+           StatusRow(tone: .err, icon: "exclamationmark.circle.fill", title: failure, hint: nil) {}
++        } else if continueInApp {
++          StatusRow(
++            tone: .info, icon: "safari", title: String(localized: "在 Captae 中继续"),
++            hint: String(localized: "存好链接后，打开 Captae 在网页里选择要下载的媒体。")) {}
+         } else {
+           qualityRow
+         }
+         Button {
+-          onConfirm(ShareChoice(target: effectiveTarget, quality: quality.value))
++          if content.failure != nil {
++            if !content.url.isEmpty { UIPasteboard.general.string = content.url }
++            onCancel()
++          } else {
++            onConfirm(ShareChoice(target: effectiveTarget, quality: quality.value))
++          }
+         } label: {
+-          Text(holding ? "先存着" : "下载").frame(maxWidth: .infinity)
++          Text(buttonTitle).frame(maxWidth: .infinity)
+         }
+         .buttonStyle(.primaryWide)
+-        .disabled(reading || content.failure != nil)
++        .disabled(reading)
+         .padding(.top, 6)
+-        if effectiveTarget == .phone && !reading && content.failure == nil {
++        if effectiveTarget == .phone && !reading && !continueInApp && content.failure == nil {
+           Text("打开 Captae 就开始下")
+             .font(.cpMeta)
+             .foregroundStyle(Palette.ink3)
+diff --git a/apps/ios/CaptaeKit/Outbox.swift b/apps/ios/CaptaeKit/Outbox.swift
+index e1c9452..d2d1d6b 100644
+--- a/apps/ios/CaptaeKit/Outbox.swift
++++ b/apps/ios/CaptaeKit/Outbox.swift
+@@ -8,9 +8,13 @@ import Foundation
+ public enum SharedStore {
+   public static let groupID = "group.app.captae.mobile"
+ 
++  public static var groupContainer: URL? {
++    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)
++  }
++
+   /// App Group 的目录；拿不到（签名里没有 App Group）时退回自己的 Application Support，App 自己照样能用
+   public static var container: URL {
+-    if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
++    if let url = groupContainer {
+       return url
+     }
+     let url = URL.applicationSupportDirectory.appending(path: "Captae", directoryHint: .isDirectory)
+@@ -49,12 +53,14 @@ public struct PendingDownload: Codable, Hashable, Sendable, Identifiable {
+   public var pageURL: String?
+   /// 上架版：这个网站只能在电脑上下（YouTube 这类），改不成在手机上下
+   public var computerOnly: Bool
++  /// 在主 App 内打开原网页进行选择；旧版队列没有该字段。
++  public var needsBrowser: Bool?
+   public var createdAt: Date
+ 
+   public init(
+     id: UUID = UUID(), url: String, title: String? = nil, thumb: String? = nil, site: String? = nil, target: Target,
+     quality: String? = nil, audioOnly: Bool = false, pageURL: String? = nil, computerOnly: Bool = false,
+-    createdAt: Date = .now
++    needsBrowser: Bool? = nil, createdAt: Date = .now
+   ) {
+     self.id = id
+     self.url = url
+@@ -66,6 +72,7 @@ public struct PendingDownload: Codable, Hashable, Sendable, Identifiable {
+     self.audioOnly = audioOnly
+     self.pageURL = pageURL
+     self.computerOnly = computerOnly
++    self.needsBrowser = needsBrowser
+     self.createdAt = createdAt
+   }
+ }
+@@ -101,6 +108,31 @@ public enum Outbox {
+     update { $0.append(item) }
+   }
+ 
++  /// 分享扩展必须确认写进了共享容器。无法读取旧队列时保留原文件。
++  public static func appendShared(_ item: PendingDownload) -> Bool {
++    guard let container = SharedStore.groupContainer else { return false }
++    let destination = container.appending(path: "outbox.json")
++    let coordinator = NSFileCoordinator()
++    var error: NSError?
++    var saved = false
++    coordinator.coordinate(writingItemAt: destination, options: .forMerging, error: &error) { url in
++      do {
++        var list: [PendingDownload]
++        do {
++          list = try JSONDecoder().decode([PendingDownload].self, from: Data(contentsOf: url))
++        } catch let readError as CocoaError where readError.code == .fileReadNoSuchFile {
++          list = []
++        }
++        list.append(item)
++        try JSONEncoder().encode(list).write(to: url, options: .atomic)
++        saved = true
++      } catch {
++        saved = false
++      }
++    }
++    return saved
++  }
++
+   private static func read(_ url: URL) -> [PendingDownload] {
+     guard let data = try? Data(contentsOf: url) else { return [] }
+     return (try? JSONDecoder().decode([PendingDownload].self, from: data)) ?? []
+diff --git a/apps/ios/CaptaeShare/ShareRoot.swift b/apps/ios/CaptaeShare/ShareRoot.swift
+index d1e9766..f72fd95 100644
+--- a/apps/ios/CaptaeShare/ShareRoot.swift
++++ b/apps/ios/CaptaeShare/ShareRoot.swift
+@@ -1,4 +1,4 @@
+-// 分享卡片的数据：拿到链接 → 用 Rust 核心读取信息（标题、封面、时长；上架版认出 YouTube 这类网站就说「在电脑上下」）→
++// 分享卡片先用 Rust 核心读取信息，读不到媒体时可在主 App 打开网页，或由用户选择发给电脑。
+ // 用户点「下载 / 先存着」→ 写进 App Group 的待发列表（CaptaeKit/Outbox.swift），App 下次回到前台时取走：
+ // 去向是手机的开始下，去向是电脑的显示成「等电脑上线」（远程控制接好以后连上就发过去）。
+ // 扩展里的核心用自己的临时目录（只读取信息，不下载），不碰 App 的数据目录（两个进程同时写 queue.json、素材库会打架）。
+@@ -10,13 +10,12 @@ struct ShareRoot: View {
+   var finish: () -> Void
+ 
+   @State private var content: ShareCardContent?
+-  /// 读到的媒体地址（网页里找到的）、原网页
++  /// 读到的媒体地址；原网页保存在 content.url。
+   @State private var mediaURL: String?
+-  @State private var pageURL: String?
+   @State private var noLink = false
+   @State private var token = CancelToken()
+   /// App 记下的、现在发到哪台电脑
+-  private let computer = SharedStore.defaults.string(forKey: SharedStore.computerNameKey)
++  private let computer = SharedStore.groupContainer == nil ? nil : SharedStore.defaults.string(forKey: SharedStore.computerNameKey)
+ 
+   var body: some View {
+     // 系统把扩展放在它自己的一张 sheet 里，卡片直接画在里面（再弹一张 sheet 会叠成两层）
+@@ -54,32 +53,40 @@ struct ShareRoot: View {
+       noLink = true
+       return
+     }
++    guard SharedStore.groupContainer != nil else {
++      content = ShareCardContent(
++        url: url, reading: false, failure: String(localized: "分享扩展缺少共享权限。请复制链接，打开 Captae 后粘贴。"))
++      return
++    }
+     content = ShareCardContent(url: url)
+     do {
+       let core = try Self.openCore()
+       let p = try await core.probe(url: url, cancel: token)
+       mediaURL = p.resolvedUrl
+-      pageURL = p.resolvedUrl == nil ? nil : url
+       content = ShareCardContent(
+         url: url, title: p.title, thumb: p.thumbnail, fmt: Self.format(p.kind, url: p.resolvedUrl ?? url), dur: Self.clock(p.duration), reading: false)
+-    } catch MobileError.Failed(let f) where f.code == "unsupported_here" {
+-      content = ShareCardContent(url: url, reading: false, computerOnlySite: f.site ?? Site.label(plat: nil, url: url))
+     } catch MobileError.Failed(let f) where f.code == "cancelled" {
+       return
+-    } catch MobileError.Failed(let f) {
+-      content = ShareCardContent(url: url, reading: false, failure: f.message)
++    } catch is CancellationError {
++      return
+     } catch {
+-      content = ShareCardContent(url: url, reading: false, failure: error.localizedDescription)
++      content = ShareCardContent(url: url, reading: false, needsBrowser: true)
+     }
+   }
+ 
+   private func save(_ choice: ShareChoice) {
+-    guard let c = content else { return }
+-    Outbox.append(
+-      PendingDownload(
+-        url: mediaURL ?? c.url, title: c.title, thumb: c.thumb, site: c.computerOnlySite,
+-        target: choice.target == .computer ? .computer : .phone, quality: choice.quality, pageURL: pageURL,
+-        computerOnly: c.computerOnlySite != nil))
++    guard let c = content, !c.reading, c.failure == nil else { return }
++    let phone = choice.target == .phone
++    let resolved = phone && !c.needsBrowser ? mediaURL : nil
++    let item = PendingDownload(
++      url: resolved ?? c.url, title: c.title, thumb: c.thumb, site: Site.label(plat: nil, url: c.url),
++      target: phone ? .phone : .computer, quality: choice.quality, pageURL: resolved == nil ? nil : c.url,
++      needsBrowser: phone && c.needsBrowser ? true : nil)
++    guard Outbox.appendShared(item) else {
++      content = ShareCardContent(
++        url: c.url, reading: false, failure: String(localized: "无法保存到共享队列。请复制链接，打开 Captae 后粘贴。"))
++      return
++    }
+     finish()
+   }
+ 

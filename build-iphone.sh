@@ -7,11 +7,6 @@ test "$(git rev-parse HEAD)" = 9bea488e8e4e16882edf85b66586431980a75ad3
 xcodebuild -version
 xcrun --sdk iphoneos --show-sdk-version
 command -v xcodegen >/dev/null || brew install xcodegen
-rustup toolchain install stable --profile minimal
-export RUSTUP_TOOLCHAIN=stable
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-cargo fetch --locked --target aarch64-apple-ios --target aarch64-apple-darwin
-bash scripts/mobile/build-rust-ios.sh
 # Xcode 26.6 times out while inferring the result type of the nested row-width expression.
 git apply - <<'PATCH'
 diff --git a/apps/ios/Captae/Downloads/DownloadsView.swift b/apps/ios/Captae/Downloads/DownloadsView.swift
@@ -37,7 +32,8 @@ build_dir="$(mktemp -d)"
 xcodebuild -quiet -project apps/ios/Captae.xcodeproj -scheme Captae \
   -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
   -derivedDataPath "$build_dir/derived" CODE_SIGNING_ALLOWED=NO \
-  CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= ARCHS=arm64 build
+  CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= ARCHS=arm64 \
+  MARKETING_VERSION=0.3.1 CURRENT_PROJECT_VERSION=2 build
 
 mkdir -p "$build_dir/Payload" "$root/dist"
 app="$build_dir/Payload/Captae.app"
@@ -65,6 +61,6 @@ for bundle in "$app" "$extension"; do
 done
 codesign --verify --deep --strict "$app"
 
-ipa=Captae-v0.5.0-iPhone-arm64.ipa
+ipa=Captae-PhoneFirst-0.3.1-arm64.ipa
 (cd "$build_dir" && /usr/bin/zip -q -y -r "$root/dist/$ipa" Payload)
 (cd "$root/dist" && unzip -tq "$ipa" && shasum -a 256 "$ipa" > "$ipa.sha256")

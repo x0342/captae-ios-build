@@ -1,0 +1,445 @@
+diff --git a/crates/captae-core/src/engine/aria2.rs b/crates/captae-core/src/engine/aria2.rs
+index 69ea3ad..3ca66c2 100644
+--- a/crates/captae-core/src/engine/aria2.rs
++++ b/crates/captae-core/src/engine/aria2.rs
+@@ -22,6 +22,16 @@ pub struct Head {
+ }
+ 
+ impl Head {
++    /// 先用服务器声明的真实格式，缺失时依次采用文件后缀和浏览器提供的媒体类型。
++    pub(crate) fn set_web_filename(&mut self, title: Option<&str>, fallback: &str) {
++        let file = Path::new(&self.filename);
++        let known_ext = file.extension().and_then(|s| s.to_str()).filter(|s| crate::detect::media_kind_of_ext(s) != "other");
++        let ext = self.content_type.as_deref().and_then(ext_for_type).or(known_ext).unwrap_or(fallback);
++        let stem = title.or_else(|| file.file_stem().and_then(|s| s.to_str())).unwrap_or("download");
++        let stem = stem.strip_suffix(&format!(".{ext}")).unwrap_or(stem);
++        self.filename = crate::util::safe_file_name(&format!("{stem}.{ext}"));
++    }
++
+     /// 电台直播流：有 icy 头，或者是音频却没有大小（FIP、Radio Paradise）。当普通文件下会一直下下去（FIXES 第 13 项）
+     pub fn is_stream(&self) -> bool {
+         let audio = self.content_type.as_deref().is_some_and(|c| {
+@@ -76,6 +86,8 @@ fn ext_for_type(ct: &str) -> Option<&'static str> {
+         "audio/mpeg" => "mp3",
+         "audio/mp4" | "audio/x-m4a" => "m4a",
+         "audio/flac" => "flac",
++        "audio/aac" => "aac",
++        "audio/ogg" => "ogg",
+         "audio/wav" | "audio/x-wav" => "wav",
+         "image/png" => "png",
+         "image/jpeg" => "jpg",
+diff --git a/crates/captae-core/src/engine/direct.rs b/crates/captae-core/src/engine/direct.rs
+index 0019e20..0e5d4eb 100644
+--- a/crates/captae-core/src/engine/direct.rs
++++ b/crates/captae-core/src/engine/direct.rs
+@@ -119,6 +119,12 @@ pub async fn run(ctx: &Ctx, url: &str, target: &Path) -> Result<Output> {
+         if !resp.status().is_success() {
+             return Err(crate::errors::http_status(status, url).into());
+         }
++        if req.web_media_ext().is_some() {
++            let ct = hv(reqwest::header::CONTENT_TYPE).unwrap_or_default().to_ascii_lowercase();
++            if ct.starts_with("text/") || ct.contains("json") || ct.contains("xml") {
++                anyhow::bail!("{}", crate::tr!("下载到的不是视频或音频，可能是网页或别的文件"));
++            }
++        }
+         let resumed = status == 206 && have > 0;
+         let (mut file, mut got) = if resumed {
+             ctx.h.update(|j| j.log(crate::tr!("从 {size} MB 处接着下", size = crate::i18n::decimal(mb(have as f64), 1))));
+diff --git a/crates/captae-core/src/model.rs b/crates/captae-core/src/model.rs
+index 88d73d8..c7b1120 100644
+--- a/crates/captae-core/src/model.rs
++++ b/crates/captae-core/src/model.rs
+@@ -114,7 +114,7 @@ pub struct AddRequest {
+     pub headers: BTreeMap<String, String>,
+     /// 来自插件嗅探：进入排队，不插队
+     pub from_sniff: bool,
+-    /// 谁发起的：ui / extension / clipboard / agent:<client>
++    /// 谁发起的：ui / extension / clipboard / agent:<client> / webview:<媒体类型>
+     pub origin: Option<String>,
+     /// 高级模式下 agent 直接透传给底层工具的参数
+     pub raw_args: Option<Vec<String>>,
+@@ -229,6 +229,17 @@ impl Section {
+ }
+ 
+ impl AddRequest {
++    /// 网页播放器识别出的媒体类型跟着来源一起存入队列，重启后仍能识别没有后缀的链接。
++    pub(crate) fn web_media_ext(&self) -> Option<&'static str> {
++        match self.origin.as_deref()? {
++            "webview:video" => Some("mp4"),
++            "webview:audio" => Some("m4a"),
++            "webview:image" => Some("jpg"),
++            "webview:hls" => Some("m3u8"),
++            _ => None,
++        }
++    }
++
+     /// 存进 queue.json 的样子：去掉 cookies 和请求头里的 `Cookie`（登录状态不长期留在磁盘上）
+     pub fn without_secrets(&self) -> AddRequest {
+         let mut r = self.clone();
+diff --git a/crates/captae-core/src/queue.rs b/crates/captae-core/src/queue.rs
+index 2a58a86..951cf5b 100644
+--- a/crates/captae-core/src/queue.rs
++++ b/crates/captae-core/src/queue.rs
+@@ -348,7 +348,19 @@ impl Core {
+ 
+     // ------------------------------------------------------------------ 添加
+ 
++    /// 网页播放器提供的地址可能没有后缀，也可能和网站页面共用域名。
++    pub fn add_web_media(&self, mut req: AddRequest, kind: &str) -> Result<Job> {
++        req.origin = Some(format!("webview:{kind}"));
++        if req.web_media_ext().is_none() {
++            bail!(tr!("链接无效"));
++        }
++        self.add(req)
++    }
++
+     pub fn add(&self, mut req: AddRequest) -> Result<Job> {
++        if let Some(ext) = req.web_media_ext() {
++            return self.enqueue(req, Some(ext));
++        }
+         // 交来的是一段文字（App「分享」复制出来的、插件和 AI 助手原样转来的）：取出里面的链接（detect::pick_links）；
+         // 有几条时不猜是哪一条，让调用方一次给一个（桌面端输入框自己会一条一条加）
+         let links = detect::pick_links(&req.url);
+@@ -359,11 +371,25 @@ impl Core {
+         }
+         // 跳转包装（YouTube /redirect?q=…）、B 站语言前缀、Dropbox 分享页、Commons 文件页：先理顺（detect::canonical）
+         req.url = detect::canonical(&req.url);
++        self.enqueue(req, None)
++    }
++
++    fn enqueue(&self, mut req: AddRequest, web_ext: Option<&str>) -> Result<Job> {
+         // 微信视频号：第一次下之前要在桌面端看过说明（会用元宝账号、元宝账号有被封的先例、画质是预览档）。插件、AI 助手、命令行交来的也一样，不悄悄去解析
+         if crate::channels::is_share(&req.url) && !self.settings().channels_ack {
+             bail!(tr!("下载微信视频号之前，先在 Captae 的下载页里粘一次视频号链接，看完说明"));
+         }
+-        let d = detect::detect(&req.url).ok_or_else(|| anyhow!(tr!("链接好像不完整，检查一下是不是少复制了开头的 https://")))?;
++        let mut d = detect::detect(&req.url).ok_or_else(|| anyhow!(tr!("链接好像不完整，检查一下是不是少复制了开头的 https://")))?;
++        if let Some(ext) = web_ext {
++            if ext == "m3u8" || d.kind == Kind::Hls {
++                d.kind = Kind::Hls;
++                d.eng = Engine::Hls;
++            } else {
++                d.kind = Kind::File;
++                d.eng = Engine::Aria2;
++                d.ext.get_or_insert_with(|| ext.to_string());
++            }
++        }
+         // 插件放在请求头里的 Cookie 搬进 cookies（请求头会原样拼进 yt-dlp / aria2 的命令行参数）；写不进文件的丢掉
+         let moved = login::take_cookie_header(&mut req.headers, &req.url);
+         req.cookies.extend(moved);
+@@ -420,7 +446,7 @@ impl Core {
+         // 只有用户在界面上亲手开始的才插队；插件、AI 助手、命令行加进来的按顺序排
+         // 手机上点的「发到电脑」（captae-remote 加进来的，origin 是 `remote:<手机名>`）也是用户亲手开始的
+         let remote = origin.strip_prefix("remote:").map(str::to_string);
+-        let manual = !from_sniff && (origin == "ui" || origin == "extension" || remote.is_some());
++        let manual = !from_sniff && (origin == "ui" || origin == "extension" || remote.is_some() || web_ext.is_some());
+         let untitled = d.kind == Kind::Page && req.page_title.is_none();
+         let mut job = Job {
+             id,
+@@ -429,7 +455,7 @@ impl Core {
+             title: match d.kind {
+                 Kind::Page => req.page_title.clone().unwrap_or_else(|| tr!("{host} · 正在读取标题…", host = d.host)),
+                 // M3U8 的文件名通常是 index / master 这种，没有意义，有网页标题就用网页标题
+-                _ => req.page_title.clone().filter(|_| d.kind == Kind::Hls).unwrap_or(name),
++                _ => req.page_title.clone().filter(|_| d.kind == Kind::Hls || web_ext.is_some()).unwrap_or(name),
+             },
+             src: detect::short_src(&req.url),
+             url: req.url.clone(),
+@@ -1010,7 +1036,9 @@ impl Core {
+             return self.recover_recording(&h, &ctx).await;
+         }
+         // lnkd.in 这种要联网才拆得开的跳转：换成目标链接再往下走（FIXES 第 11 项）
+-        if let Some(t) = detect::unwrap_remote(&ctx.http, &h.snapshot().url).await {
++        let source = h.snapshot();
++        let unwrapped = if source.req.web_media_ext().is_some() { None } else { detect::unwrap_remote(&ctx.http, &source.url).await };
++        if let Some(t) = unwrapped {
+             if let Some(d2) = detect::detect(&t) {
+                 h.update(|j| {
+                     j.log(tr!("这是跳转链接，目标是 {target}", target = t));
+@@ -1048,6 +1076,9 @@ impl Core {
+             if eng == Engine::Aria2 {
+                 let head = aria2::head(&ctx.http, &job.url, &req.headers, &ctx.auth.jar()).await?;
+                 if head.is_html() {
++                    if req.web_media_ext().is_some() {
++                        bail!(tr!("下载到的不是视频或音频，可能是网页或别的文件"));
++                    }
+                     eng = Engine::YtDlp;
+                     h.update(|j| {
+                         j.eng = Engine::YtDlp;
+@@ -1204,14 +1235,17 @@ impl Core {
+                     }
+                 }
+                 Engine::Aria2 => {
+-                    let head = match pre_head.take() {
++                    let mut head = match pre_head.take() {
+                         Some(x) => x,
+                         None => aria2::head(&ctx.http, &job.url, &req.headers, &ctx.auth.jar()).await?,
+                     };
+-                    if head.content_type.as_deref().map(|c| c.contains("mpegurl")).unwrap_or(false) {
++                    if head.content_type.as_deref().is_some_and(|c| c.to_ascii_lowercase().contains("mpegurl")) {
+                         eng = Engine::Hls;
+                         h.update(|j| j.eng = Engine::Hls);
+                     } else {
++                        if let Some(fallback) = req.web_media_ext() {
++                            head.set_web_filename(req.page_title.as_deref(), fallback);
++                        }
+                         kind_hint = detect::media_kind_of_ext(head.filename.rsplit('.').next().unwrap_or(""));
+                         // 重新打开后继续（任务信息没存，要重读）：恢复回来的文件旁边还有 `.aria2` 标记，就是这个任务自己下到一半的，接着写它。
+                         // 换成网站给的文件名的话，保存位置里已经有下完的同名文件时（这次的半截当初就叫「x (2).mp4」），
+@@ -1228,7 +1262,10 @@ impl Core {
+                         }
+                         h.update(|j| {
+                             j.live = live;
+-                            if j.untitled || !j.title.contains(' ') || j.title == d.host {
++                            if req.web_media_ext().is_some() {
++                                j.title = req.page_title.clone().unwrap_or_else(|| head.filename.clone());
++                                j.fmt = head.filename.rsplit('.').next().unwrap_or_default().to_ascii_uppercase();
++                            } else if j.untitled || !j.title.contains(' ') || j.title == d.host {
+                                 j.title = head.filename.clone();
+                                 j.untitled = false;
+                             }
+diff --git a/crates/captae-mobile/src/lib.rs b/crates/captae-mobile/src/lib.rs
+index 3b02378..5bb6c51 100644
+--- a/crates/captae-mobile/src/lib.rs
++++ b/crates/captae-mobile/src/lib.rs
+@@ -171,12 +171,12 @@ async fn probe_inner(core: Core, platform: Platform, url: String) -> Result<Mobi
+         let p = captae_core::probe::probe(&tools, &http, &url, &headers).await.map_err(|e| fail(e, &url))?;
+         return Ok(p.into());
+     }
+-    // 上架版读网页：认得的 yt-dlp 网站直接说「在电脑上下」，别的找网页里直接写着的媒体地址
+-    if let Some(name) = detect::known_site(&url) {
+-        let site = i18n::dynamic(name);
+-        return Err(fail(errors::coded("unsupported_here", tr!("{site}要在电脑上下载", site = site)), &url));
+-    }
+-    let found = page::scan(&http, &url).await.map_err(|e| fail(e, &url))?;
++    // 即使是已知站点也先查页面明确声明的媒体。动态网页交给手机浏览器。
++    let found = match page::scan(&http, &url).await {
++        Ok(found) => found,
++        Err(_) if detect::known_site(&url).is_some() => page::Found::default(),
++        Err(e) => return Err(fail(e, &url)),
++    };
+     let Some(first) = found.media.first().cloned() else {
+         return Err(fail(errors::coded("unsupported_here", tr!("这个网页里没有直接写着的视频地址，要在电脑上下载")), &url));
+     };
+@@ -259,6 +259,32 @@ impl MobileCore {
+         Ok(MobileJob::from(&j))
+     }
+ 
++    /// 网页中已识别的媒体地址。原样传递签名链接，不把它当成分享文本或网页重新解析。
++    pub fn add_web_media(&self, url: String, page_url: String, title: String, kind: String, user_agent: String) -> Result<MobileJob, MobileError> {
++        let _g = self.rt.enter();
++        let web_url = |s: &str| {
++            !s.chars().any(char::is_control)
++                && url::Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none())
++        };
++        if !web_url(&url) || (!page_url.is_empty() && !web_url(&page_url)) || user_agent.chars().any(char::is_control) {
++            return Err(fail(anyhow::anyhow!(tr!("链接无效")), &url));
++        }
++        let mut req = AddRequest {
++            url,
++            page_title: (!title.trim().is_empty()).then(|| title.trim().to_string()),
++            ..Default::default()
++        };
++        if !page_url.is_empty() {
++            req.headers.insert("Referer".into(), page_url.clone());
++            req.page_url = Some(page_url);
++        }
++        if !user_agent.trim().is_empty() {
++            req.headers.insert("User-Agent".into(), user_agent);
++        }
++        let job = self.core.add_web_media(req, &kind).map_err(|e| fail(e, ""))?;
++        Ok(MobileJob::from(&job))
++    }
++
+     /// 全部任务（按 id 排）
+     pub fn jobs(&self) -> Vec<MobileJob> {
+         let mut v: Vec<MobileJob> = self.core.jobs().iter().map(MobileJob::from).collect();
+diff --git a/crates/captae-mobile/src/page.rs b/crates/captae-mobile/src/page.rs
+index 4ef7541..6aeaf0d 100644
+--- a/crates/captae-mobile/src/page.rs
++++ b/crates/captae-mobile/src/page.rs
+@@ -41,7 +41,11 @@ fn add(media: &mut Vec<String>, u: String) {
+ }
+ 
+ /// 从 HTML 里找标题和媒体地址
+-pub fn extract(html: &str, base: &Url) -> Found {
++fn extract(html: &str, base: &Url, strict: bool) -> Found {
++    // 大型视频站会在脚本里预载推荐流和广告。只取页面明确指定的主媒体。
++    static SKIP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<!--.*?-->|<script\b[^>]*>.*?</script\s*>|<template\b[^>]*>.*?</template\s*>").unwrap());
++    static VIDEO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<video\b[^>]*?\ssrc\s*=\s*["']([^"'<>\s]+)["']"#).unwrap());
++    static PROMO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[/._?&=-])(?:ad|ads|advert|preroll|promo|preview|trailer|teaser)(?:[/._?&=-]|$)").unwrap());
+     static OG_VIDEO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<meta[^>]+(?:property|name)\s*=\s*["']og:video(?::secure_url|:url)?["'][^>]*content\s*=\s*["']([^"']+)["']"#).unwrap());
+     static OG_VIDEO2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*(?:property|name)\s*=\s*["']og:video(?::secure_url|:url)?["']"#).unwrap());
+     static OG_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<meta[^>]+(?:property|name)\s*=\s*["']og:title["'][^>]*content\s*=\s*["']([^"']+)["']"#).unwrap());
+@@ -51,6 +55,8 @@ pub fn extract(html: &str, base: &Url) -> Found {
+     // 脚本、JSON 里的完整地址
+     static ABS: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?i)(?:https?:)?//[^\s"'<>()\\]+?\.(?:{EXTS})(?:\?[^\s"'<>\\]*)?"#)).unwrap());
+ 
++    let cleaned = strict.then(|| SKIP.replace_all(html, ""));
++    let html = cleaned.as_deref().unwrap_or(html);
+     let mut media: Vec<String> = vec![];
+     // og:video 也可能是播放器页面（不是媒体），只留扩展名像媒体的
+     let looks_media = |s: &str| captae_core::detect::detect(s).is_some_and(|d| d.kind != captae_core::detect::Kind::Page);
+@@ -61,6 +67,24 @@ pub fn extract(html: &str, base: &Url) -> Found {
+             }
+         }
+     }
++    let title = OG_TITLE.captures(html).map(|c| html_text(&c[1])).or_else(|| TITLE.captures(html).map(|c| html_text(&c[1]))).filter(|t| !t.is_empty());
++    if strict {
++        if media.is_empty() {
++            for c in VIDEO.captures_iter(html) {
++                if let Some(u) = resolve(base, &c[1]).filter(|u| looks_media(u)) {
++                    add(&mut media, u);
++                }
++            }
++        }
++        media.retain(|u| {
++            let ext = captae_core::detect::detect(u).and_then(|d| d.ext).unwrap_or_default();
++            !PROMO.is_match(u) && (ext == "m3u8" || captae_core::detect::media_kind_of_ext(&ext) == "video")
++        });
++        if media.len() > 1 {
++            media.clear();
++        }
++        return Found { title, media };
++    }
+     let un = unescape(html);
+     for c in ATTR.captures_iter(&un) {
+         if let Some(u) = resolve(base, &c[1]) {
+@@ -72,20 +96,20 @@ pub fn extract(html: &str, base: &Url) -> Found {
+             add(&mut media, u);
+         }
+     }
+-    let title = OG_TITLE.captures(html).map(|c| html_text(&c[1])).or_else(|| TITLE.captures(html).map(|c| html_text(&c[1]))).filter(|t| !t.is_empty());
+     Found { title, media }
+ }
+ 
+ /// 读网页、找媒体地址。网页地址本身回的就是媒体（没有扩展名的直链）时，媒体就是它自己
+ pub async fn scan(http: &captae_core::net::HttpClient, url: &str) -> anyhow::Result<Found> {
+-    let base = Url::parse(url)?;
++    let strict = captae_core::detect::known_site(url).is_some();
+     let mut resp = http
+         .get(url)
+         .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+-        .timeout(TIMEOUT)
++        .timeout(if strict { Duration::from_secs(6) } else { TIMEOUT })
+         .send()
+         .await
+         .map_err(|e| anyhow::Error::new(captae_core::errors::from_reqwest(&e, url)))?;
++    let base = resp.url().clone();
+     let status = resp.status().as_u16();
+     if !(200..300).contains(&status) {
+         return Err(captae_core::errors::http_status(status, url).into());
+@@ -101,7 +125,7 @@ pub async fn scan(http: &captae_core::net::HttpClient, url: &str) -> anyhow::Res
+             None => break,
+         }
+     }
+-    Ok(extract(&String::from_utf8_lossy(&body), &base))
++    Ok(extract(&String::from_utf8_lossy(&body), &base, strict || captae_core::detect::known_site(base.as_str()).is_some()))
+ }
+ 
+ #[cfg(test)]
+@@ -120,7 +144,7 @@ mod tests {
+             <script>var c={"hls":"https:\/\/cdn.example.com\/live\/index.m3u8","dup":"https://cdn.example.com/v/clip.mp4?x=1&y=2"};</script>
+             <img src="poster.jpg"><a href="mailto:a@b.mp4">x</a>
+             </body></html>"#;
+-        let f = extract(html, &Url::parse("https://example.com/watch/page.html").unwrap());
++        let f = extract(html, &Url::parse("https://example.com/watch/page.html").unwrap(), false);
+         assert_eq!(f.title.as_deref(), Some("一段 演示 & 测试"));
+         assert_eq!(
+             f.media,
+@@ -133,9 +157,21 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn web_media_uses_only_unambiguous_video_tags() {
++        let base = Url::parse("https://www.douyin.com/video/1").unwrap();
++        let html = r#"<script>var x='<video src="https://cdn.test/wrong.mp4">';</script>
++            <link href="https://cdn.test/other.mp4">
++            <video src="https://cdn.test/ads/x.mp4"></video>
++            <video src="https://cdn.test/good.mp4?x=1&amp;y=2"></video>"#;
++        assert_eq!(extract(html, &base, true).media, ["https://cdn.test/good.mp4?x=1&y=2"]);
++        let two = format!(r#"{html}<video src="https://cdn.test/another.mp4"></video>"#);
++        assert!(extract(&two, &base, true).media.is_empty());
++    }
++
+     #[test]
+     fn nothing_found() {
+-        let f = extract("<html><title>空</title><img src=a.png></html>", &Url::parse("https://example.com/").unwrap());
++        let f = extract("<html><title>空</title><img src=a.png></html>", &Url::parse("https://example.com/").unwrap(), false);
+         assert_eq!(f, Found { title: Some("空".into()), media: vec![] });
+     }
+ }
+diff --git a/crates/captae-mobile/src/remote/convert.rs b/crates/captae-mobile/src/remote/convert.rs
+index 01465c2..b98f5df 100644
+--- a/crates/captae-mobile/src/remote/convert.rs
++++ b/crates/captae-mobile/src/remote/convert.rs
+@@ -73,6 +73,7 @@ pub fn job(v: &Value) -> Option<MobileJob> {
+         untitled: b(v, "untitled"),
+         src: s(v, "src"),
+         url: s(v, "url"),
++        page_url: os(v, "pageUrl"),
+         plat: os(v, "plat"),
+         engine: s(v, "eng"),
+         format: s(v, "fmt"),
+diff --git a/crates/captae-mobile/src/tests.rs b/crates/captae-mobile/src/tests.rs
+index f0098eb..c329163 100644
+--- a/crates/captae-mobile/src/tests.rs
++++ b/crates/captae-mobile/src/tests.rs
+@@ -119,8 +119,7 @@ fn ios_store_rules() {
+     assert_eq!((code(&e), e.detail().action.as_str(), e.detail().site.as_deref()), ("unsupported_here", "use_computer", Some("YouTube")));
+     let e = m.add(AddOptions { url: "https://example.com/some/page".into(), ..Default::default() }).unwrap_err();
+     assert_eq!((code(&e), e.detail().action.as_str()), ("probe_first", "probe"));
+-    let e = block(m.probe("https://b23.tv/abc".into(), None)).unwrap_err();
+-    assert_eq!(code(&e), "unsupported_here");
++    // probe 现在会实际读取站点，网页解析由本机 serve() 和 page 模块的测试覆盖。
+     // 完整版收下（之后交给 yt-dlp，现在 iOS 上没有，任务会失败成 tool）
+     let d2 = tempfile::tempdir().unwrap();
+     let full = open(d2.path(), Platform::IosFull, "");
+@@ -139,6 +138,25 @@ fn ios_store_rules() {
+     }
+ }
+ 
++#[test]
++fn web_media_preserves_signed_urls_and_original_page() {
++    let dir = tempfile::tempdir().unwrap();
++    let m = open(dir.path(), Platform::IosStore, "");
++    let page = "https://example.test/post/2";
++    let url = "http://127.0.0.1:9/play?signature=a%2Fb+%3D&src=https%3A%2F%2Fexample.test%2F%3Fx%3D1";
++    for (kind, engine) in [("video", "aria2"), ("audio", "aria2"), ("image", "aria2"), ("hls", "M3U8")] {
++        let job = m.add_web_media(url.into(), page.into(), "Example".into(), kind.into(), "Test".into()).unwrap();
++        assert_eq!(job.engine, engine);
++        assert_eq!(job.url, url);
++        assert_eq!(job.page_url.as_deref(), Some(page));
++        let request = m.core.job(job.id).unwrap().req;
++        assert_eq!(request.headers["User-Agent"], "Test");
++        assert_eq!(request.headers["Referer"], page);
++    }
++    assert!(m.add_web_media("blob:https://example.test/2".into(), page.into(), String::new(), "video".into(), String::new()).is_err());
++    assert!(m.add_web_media(url.into(), page.into(), String::new(), "other".into(), String::new()).is_err());
++}
++
+ /// 上架版读网页：找到网页里写着的 M3U8，信息是它的，标题用网页的
+ #[test]
+ fn ios_store_probe_finds_media_in_page() {
+diff --git a/crates/captae-mobile/src/types.rs b/crates/captae-mobile/src/types.rs
+index 506b00c..ea7c4b3 100644
+--- a/crates/captae-mobile/src/types.rs
++++ b/crates/captae-mobile/src/types.rs
+@@ -265,6 +265,8 @@ pub struct MobileJob {
+     /// 主机 + 路径，展示用
+     pub src: String,
+     pub url: String,
++    /// 原始网页。临时媒体地址过期后，交给电脑的是这个地址。
++    pub page_url: Option<String>,
+     /// youtube / bilibili / x / tiktok……（认得的平台）
+     pub plat: Option<String>,
+     /// yt-dlp / aria2 / M3U8
+@@ -331,6 +333,7 @@ impl From<&Job> for MobileJob {
+             untitled: j.untitled,
+             src: j.src.clone(),
+             url: j.url.clone(),
++            page_url: j.req.page_url.clone(),
+             plat: j.plat.clone(),
+             engine: code_str(&j.eng),
+             format: j.fmt.clone(),
