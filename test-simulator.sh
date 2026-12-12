@@ -47,11 +47,40 @@ for attempt in {1..25}; do
   if grep -q 'GET /index.html HTTP/1.1" 200' "$tmp/http.log"; then break; fi
   sleep 1
 done
-sleep 4
-xcrun simctl io "$device" screenshot "$tmp/browser.png"
+# A cold WebKit process may finish loading the page before the first scan returns.
+# Wait for the visible download button. This tests the Release UI without changing it.
+cat > "$tmp/check-button.swift" <<'SWIFT'
+import Foundation
+import CoreGraphics
+import ImageIO
+let path = URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL
+guard let file = CGImageSourceCreateWithURL(path, nil),
+      let screenshot = CGImageSourceCreateImageAtIndex(file, 0, nil),
+      let bitmap = CGContext(data: nil, width: 100, height: 210, bitsPerComponent: 8,
+                             bytesPerRow: 100, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
+else { fatalError("Cannot read simulator screenshot") }
+bitmap.draw(screenshot, in: CGRect(x: 0, y: 0, width: 100, height: 210))
+let pixels = bitmap.data!.assumingMemoryBound(to: UInt8.self)
+let wideRows = (170..<210).filter { row in
+    (0..<100).filter { x in pixels[100 * row + x] < 140 }.count >= 65
+}
+print("Rows with a wide download button:", wideRows.count)
+exit(wideRows.count >= 4 ? 0 : 1)
+SWIFT
+xcrun swiftc "$tmp/check-button.swift" -o "$tmp/check-button"
+detected=0
+for attempt in {1..7}; do
+  sleep 5
+  xcrun simctl io "$device" screenshot "$tmp/browser.png"
+  if "$tmp/check-button" "$tmp/browser.png"; then
+    detected=1
+    break
+  fi
+done
 sips -Z 1050 "$tmp/browser.png" --out "$root/smoke/browser.png"
 cat "$tmp/http.log"
 grep -q 'GET /index.html HTTP/1.1" 200' "$tmp/http.log"
+test "$detected" -eq 1
 
 # Relaunch with a second queued item. Save the fixture to Files in this throwaway simulator.
 xcrun simctl terminate "$device" "$bundle"
